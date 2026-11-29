@@ -63,7 +63,10 @@ class StateFingerprint:
         # 元素数 ≈ DOM 字符数 / 200 + hook/network/scripts 计数
         # 不追求精确，只要可比较
         element_count = (len(dom_summary) // 200) + hook_count + network_count + scripts_count
-        text_hash = hashlib.md5(dom_summary.encode("utf-8", errors="ignore")).hexdigest()
+        text_hash = hashlib.md5(
+            dom_summary.encode("utf-8", errors="ignore"),
+            usedforsecurity=False,
+        ).hexdigest()
         return cls(url=url, element_count=element_count, text_hash=text_hash)
 
     def short(self) -> str:

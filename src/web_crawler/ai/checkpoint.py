@@ -254,7 +254,7 @@ class CheckpointManager:
 
             # 稳定标识：url+task 哈希（不含时间戳），保证跨进程/跨 run 可续跑
             raw = f"{url}|{task}"
-            self.task_id = hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
+            self.task_id = hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
         return self.task_id
 
     def ensure_task_id(self, url: str = "", task: str = "") -> str:

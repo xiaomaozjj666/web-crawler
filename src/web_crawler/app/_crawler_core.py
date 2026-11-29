@@ -56,7 +56,8 @@ if hasattr(sys.stderr, "reconfigure"):
 # ── AES 解密支持 ──────────────────────────────────────────────────────
 
 try:
-    from Crypto.Cipher import AES as _AES
+    # pycryptodome, not legacy pycrypto
+    from Crypto.Cipher import AES as _AES  # nosec B413
 
     HAS_AES = True  # pragma: no cover - pycryptodome 未安装时不可达
 except ImportError:

@@ -181,5 +181,5 @@ except WebCrawlerError as e:
   DNS 钉扎与安全边界
 - [AI 能力指南](guides/ai.md) — AIExtractor、AIScrapeAgent、图片验证码、
   JS 逆向 Agent
-- [API 参考](api-reference.md) — 全部 66 个公开符号的自动生成文档
+- [API 参考](api-reference.md) — 全部公开符号的自动生成文档（数量随版本增长，以 `web_crawler.__all__` 为准）
 - [JS 逆向 Agent](reverse-agent.md) — 完整逆向手册

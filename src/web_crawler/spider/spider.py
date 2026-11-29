@@ -188,7 +188,7 @@ class DupeFilter:
 
     @staticmethod
     def fingerprint(request: Request) -> str:
-        h = hashlib.sha1()
+        h = hashlib.sha1(usedforsecurity=False)
         h.update(request.method.upper().encode("utf-8"))
         h.update(b"\x00")
         h.update(request.url.encode("utf-8"))

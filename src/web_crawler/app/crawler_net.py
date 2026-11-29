@@ -630,7 +630,7 @@ def output_path_for_url(
         if guessed:
             relative = relative.with_suffix(guessed)
     if parsed.query:
-        digest = hashlib.sha1(parsed.query.encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha1(parsed.query.encode("utf-8"), usedforsecurity=False).hexdigest()[:10]
         relative = relative.with_name(f"{relative.stem}_{digest}{relative.suffix}")
     return output_dir / relative
 

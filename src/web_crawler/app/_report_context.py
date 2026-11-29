@@ -20,7 +20,8 @@ from web_crawler.app.crawler_models import ManifestRow
 # pycryptodome 是否可用（build_recommendations 的加密提示文案用）。
 # 与 app.crawler 中的探测保持一致。
 try:
-    from Crypto.Cipher import AES as _AES  # noqa: F401 - 仅探测 pycryptodome 可用性
+    # pycryptodome, not legacy pycrypto
+    from Crypto.Cipher import AES as _AES  # noqa: F401  # nosec B413
 
     HAS_AES = True  # pragma: no cover - pycryptodome 未安装时不可达
 except ImportError:
