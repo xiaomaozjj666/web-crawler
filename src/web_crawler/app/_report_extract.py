@@ -82,6 +82,22 @@ OVERLAY_PATTERNS = [
 ]
 
 
+_OVERLAY_IDS_ALT = (
+    "mask|overlay|shadow|shade|dialog|lightbox|modal|popup|subscribe|"
+    "subscribe-box|signin|login|paywall|vip|member|register|download-app|"
+    "cookie-notice|cookieConsent|announce|notice-bar|guide|guideLayer|"
+    "tips|toast|alertBox|videoAd|playerAd|adContainer|floatingAd"
+)
+_OVERLAY_ID_RE = re.compile(
+    rf'<div[^>]*\bid\s*=\s*["\']({_OVERLAY_IDS_ALT})["\'][^>]*>.*?</div>',
+    re.IGNORECASE | re.DOTALL,
+)
+_OVERLAY_CLASS_RE = re.compile(
+    rf'<div[^>]*\bclass\s*=\s*["\'][^"\']*({_OVERLAY_IDS_ALT})[^"\']*["\'][^>]*>.*?</div>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def strip_page_overlays(html: str, aggressive: bool = False) -> str:
     """移除页面标记中的遮罩层/弹窗/付费墙 HTML 元素。
 
@@ -95,26 +111,9 @@ def strip_page_overlays(html: str, aggressive: bool = False) -> str:
             continue  # 非激进模式跳过匹配过宽的正则
         result = pattern.sub("", result)
 
-    # 按已知 ID 移除常见遮罩容器 —— 每个属性（id= / class=）各用一条编译好的
-    # 交替正则，每个页面只扫描两次，而不是 2 * len(ids) ≈ 60 次。
-    overlay_ids_alt = (
-        "mask|overlay|shadow|shade|dialog|lightbox|modal|popup|subscribe|"
-        "subscribe-box|signin|login|paywall|vip|member|register|download-app|"
-        "cookie-notice|cookieConsent|announce|notice-bar|guide|guideLayer|"
-        "tips|toast|alertBox|videoAd|playerAd|adContainer|floatingAd"
-    )
-    result = re.sub(
-        rf'<div[^>]*\bid\s*=\s*["\']({overlay_ids_alt})["\'][^>]*>.*?</div>',
-        "",
-        result,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    result = re.sub(
-        rf'<div[^>]*\bclass\s*=\s*["\'][^"\']*({overlay_ids_alt})[^"\']*["\'][^>]*>.*?</div>',
-        "",
-        result,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+    # 按已知 ID / class 移除常见遮罩容器（模块级预编译正则，免逐页重编译）
+    result = _OVERLAY_ID_RE.sub("", result)
+    result = _OVERLAY_CLASS_RE.sub("", result)
 
     return result
 

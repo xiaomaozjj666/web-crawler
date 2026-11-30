@@ -263,6 +263,7 @@ class ReverseAgentRunner:
                 job.status = "error"
                 job.error = str(exc)
                 job.exit_code = 1
+                job.finished_at = time.time()
 
     def _on_event(self, job: ReverseJobState, event: object, agent: object) -> None:
         """EventBus 订阅器：把 AgentEvent 推到 ReverseJobState。
@@ -435,13 +436,15 @@ class ReverseAgentRunner:
 
 def run_reverse_job(job: ReverseJobState) -> None:
     """子线程入口：启动 ReverseAgentRunner。"""
-    job.status = "running"
+    with job.state_lock:
+        job.status = "running"
     ReverseAgentRunner().run_job(job)
 
 
 def run_captcha_job(job: CaptchaJobState) -> None:
     """子线程入口：CaptchaManager.solve_url 一键式验证码识别。"""
-    job.status = "running"
+    with job.state_lock:
+        job.status = "running"
     try:
         from ..ai.captcha import CaptchaManager
         from ..ai.image_captcha import ImageCaptchaSolver
@@ -452,10 +455,11 @@ def run_captcha_job(job: CaptchaJobState) -> None:
         result = manager.solve_url(job.url, headless=job.headless)
         with job.state_lock:
             job.result = result
-        job.status = "done"
+            job.status = "done"
     except Exception as exc:
         with job.state_lock:
             job.error = str(exc)
-        job.status = "error"
+            job.status = "error"
     finally:
-        job.finished_at = time.time()
+        with job.state_lock:
+            job.finished_at = time.time()

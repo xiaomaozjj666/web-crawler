@@ -26,12 +26,15 @@
       });
     }
 
+    /* 步骤类型调色板：renderStep 与 SSE 增量 appendReverseEvent 共用 */
+    var STEP_COLORS = {
+      navigate: '#3b82f6', inject_hook: '#a855f7', analyze_js: '#f97316',
+      wait: '#6b7280', extract: '#22c55e', solve_captcha: '#eab308', done: '#16a34a',
+      click: '#06b6d4', type: '#8b5cf6', scroll: '#64748b',
+      press: '#f59e0b', hover: '#ec4899', select_option: '#14b8a6'
+    };
+
     function renderStep(s) {
-      /* 步骤类型调色板：全局唯一一份，第二个 script 块也复用它（原来两份内容完全相同） */
-    var STEP_COLORS = { navigate: '#3b82f6', inject_hook: '#a855f7', analyze_js: '#f97316',
-                       wait: '#6b7280', extract: '#22c55e', solve_captcha: '#eab308', done: '#16a34a',
-                       click: '#06b6d4', type: '#8b5cf6', scroll: '#64748b',
-                       press: '#f59e0b', hover: '#ec4899', select_option: '#14b8a6' };
       var color = STEP_COLORS[s.action_type] || '#6b7280';
       var confColor = '#6b7280';
       if (s.confidence != null) {
@@ -93,6 +96,7 @@
         };
         card.onclick = open;
         card.onkeydown = function(e) {
+          if (isImeComposing(e)) return;
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
         };
       });
@@ -113,12 +117,13 @@
       if (screenshotModalOpener) { try { screenshotModalOpener.focus(); } catch(_) {} screenshotModalOpener = null; }
     }
     screenshotModal.onclick = closeScreenshotModal;
-    /* 全局 Esc：关闭截图/结果弹窗 */
+    /* 全局 Esc：优先关闭截图预览弹窗（结果弹窗由 04-history-results.js 处理） */
     document.addEventListener('keydown', function(e) {
-      if (e.key !== 'Escape') return;
-      if (screenshotModal && screenshotModal.classList.contains('show')) { closeScreenshotModal(); return; }
-      var resultsModal = document.getElementById('results-modal');
-      if (resultsModal && resultsModal.classList.contains('show')) { closeResults(); }
+      if (isImeComposing(e) || e.key !== 'Escape') return;
+      if (screenshotModal && screenshotModal.classList.contains('show')) {
+        e.stopImmediatePropagation();
+        closeScreenshotModal();
+      }
     });
 
     async function pollReverse() {
@@ -165,10 +170,12 @@
       document.getElementById('rev-judge').textContent = judgeText;
       document.getElementById('rev-analysis').textContent = data.analysis || '--';
 
-      /* 同步更新底部统计卡片（避免重复 DOM ID 导致永不刷新） */
+      /* 同步更新底部统计卡片（step_durations 单位为秒，优先复用后端 avg_step_ms） */
       var steps = (data.steps || []).length;
       var stepDurations = data.step_durations || [];
-      var avgMs = stepDurations.length ? (stepDurations.reduce(function(a, b) { return a + b; }, 0) / stepDurations.length) : 0;
+      var avgMs = data.avg_step_ms != null
+        ? Number(data.avg_step_ms)
+        : (stepDurations.length ? (stepDurations.reduce(function(a, b) { return a + b; }, 0) / stepDurations.length) * 1000 : 0);
       var hookCount = data.hook_count || 0;
       var tpFound = data.target_params_found || {};
       var targetFound = Object.keys(tpFound).length;
@@ -203,7 +210,7 @@
       /* 降级：HTTP 轮询（用 setTimeout 递归避免并发重叠） */
       var schedulePoll = function() {
         var statusEl = document.getElementById('rev-status');
-        var currentStatus = statusEl ? statusEl.textContent : '';
+        var currentStatus = statusEl ? (statusEl.dataset.status || '') : '';
         var interval = (currentStatus === 'running') ? REVERSE_POLL_RUNNING : REVERSE_POLL_IDLE;
         reverseTimer = setTimeout(function() {
           pollReverse().then(function() {
@@ -221,9 +228,11 @@
     function startReverseSSE() {
       if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
       if (reverseTimer) { clearTimeout(reverseTimer); reverseTimer = null; }
-      reverseSSE = new EventSource('/reverse/stream?id=' + encodeURIComponent(currentReverseJobId));
+      var jobToken = currentReverseJobId;
+      reverseSSE = new EventSource('/reverse/stream?id=' + encodeURIComponent(jobToken));
       /* 快照事件：更新整个 UI */
       reverseSSE.addEventListener('snapshot', function(e) {
+        if (jobToken !== currentReverseJobId) return;
         try {
           var data = JSON.parse(e.data);
           updateReverseUI(data);
@@ -231,13 +240,22 @@
       });
       /* 单步事件：增量更新轨迹 */
       reverseSSE.addEventListener('step', function(e) {
+        if (jobToken !== currentReverseJobId) return;
         try {
           var evt = JSON.parse(e.data);
           appendReverseEvent(evt);
         } catch(err) {}
       });
+      /* 任务已从服务端注册表移除：停止连接与轮询 */
+      reverseSSE.addEventListener('gone', function() {
+        if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
+        if (jobToken !== currentReverseJobId) return;
+        updateReverseUI({ status: 'missing' });
+      });
       /* 终态事件：关闭 SSE */
       reverseSSE.addEventListener('final', function(e) {
+        if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
+        if (jobToken !== currentReverseJobId) return;
         try {
           var data = JSON.parse(e.data);
           updateReverseUI(data);
@@ -246,11 +264,14 @@
             renderScreenshots(data.screenshots, data.error_screenshot, currentReverseJobId);
           }
         } catch(err) {}
-        if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
       });
       reverseSSE.onerror = function() {
-        /* SSE 断开，降级为轮询 */
+        /* SSE 断开，仅当前任务仍活跃时降级为轮询 */
         if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
+        if (jobToken !== currentReverseJobId) return;
+        var st = document.getElementById('rev-status');
+        var rawStatus = st ? (st.dataset.status || '') : '';
+        if (['done', 'error', 'cancelled', 'missing'].indexOf(rawStatus) >= 0) return;
         if (!reverseTimer && currentReverseJobId) {
           /* 用 setTimeout 递归避免并发重叠 */
           var scheduleFallback = function() {
@@ -309,6 +330,7 @@
       document.getElementById('rev-current-step').textContent = data.current_step || 0;
       document.getElementById('rev-max-steps-display').textContent = data.max_steps || 20;
       var statusBadge = document.getElementById('rev-status');
+      statusBadge.dataset.status = data.status || '';
       statusBadge.textContent = STATUS_LABELS[data.status] || data.status || '--';
       statusBadge.className = 'status-badge ' + (data.status || '');
       /* 运行中确保停止可用：页面刷新后按钮初始为 disabled,轮询恢复时重新启用 */
@@ -370,11 +392,11 @@
         lastRenderedStepCount = Math.max(lastRenderedStepCount, stepCount);
       }
       updateStats(data);
-      if (['done', 'error', 'cancelled'].includes(data.status)) {
+      if (['done', 'error', 'cancelled', 'missing'].indexOf(data.status) >= 0) {
         if (reverseSSE) { reverseSSE.close(); reverseSSE = null; }
         if (reverseTimer) { clearTimeout(reverseTimer); reverseTimer = null; }
         reverseLogCleared = false;
-        showReverseResult(data);
+        if (data.status !== 'missing') showReverseResult(data);
         /* 恢复提交按钮状态，让用户能启动新任务 */
         var form = document.getElementById('reverse-form');
         if (form) {
@@ -445,7 +467,7 @@
       if (myToken !== currentReverseJobId) return;
       /* 若任务仍在运行，恢复实时轮询/SSE */
       var statusEl = document.getElementById('rev-status');
-      var status = statusEl ? statusEl.textContent : '';
+      var status = statusEl ? (statusEl.dataset.status || '') : '';
       if (status === 'running') { startReversePolling(); }
       /* 高亮当前选中的历史项 */
       document.querySelectorAll('.history-item').forEach(function(el) {
@@ -472,17 +494,25 @@
 
     /* ========== 配置导入导出 ========== */
     document.getElementById('rev-config-export').onclick = function() {
-      var formData = new FormData(reverseForm);
-      fetch('/reverse/config/export', { method: 'POST', body: formData })
-        .then(function(r) { return r.json(); })
+      var body = new URLSearchParams(new FormData(reverseForm));
+      fetch('/reverse/config/export', { method: 'POST', body: body })
+        .then(function(r) {
+          return r.json().then(function(d) {
+            if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+            return d;
+          });
+        })
         .then(function(data) {
           if (data.error) { alert(data.error); return; }
           var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+          var url = URL.createObjectURL(blob);
           var a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
+          a.href = url;
           a.download = 'reverse_config.json';
+          document.body.appendChild(a);
           a.click();
-          URL.revokeObjectURL(a.href);
+          a.remove();
+          setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
         })
         .catch(function(e) { alert('导出失败: ' + e.message); });
     };
@@ -590,7 +620,7 @@
       /* 若当前任务仍在运行，需用户确认才能启动新任务 */
       if (currentReverseJobId && !submitBtn.disabled) {
         var statusEl = document.getElementById('rev-status');
-        var curStatus = statusEl ? statusEl.textContent : '';
+        var curStatus = statusEl ? (statusEl.dataset.status || '') : '';
         if (curStatus === 'running' && !confirm('当前有任务正在运行，是否强制启动新任务？')) {
           return;
         }
@@ -603,7 +633,9 @@
       document.getElementById('rev-result-section').style.display = 'none';
       document.getElementById('rev-trace').innerHTML = '<div class="trace-empty">正在启动 Agent…（首次使用会自动下载浏览器组件，可能需要几分钟）</div>';
       try {
-        var result = await fetch('/reverse/run', { method: 'POST', body: new FormData(reverseForm) }).then(function(r) { return r.json(); });
+        var resp = await fetch('/reverse/run', { method: 'POST', body: new URLSearchParams(new FormData(reverseForm)) });
+        var result = await resp.json();
+        if (!resp.ok) throw new Error((result && result.error) || ('HTTP ' + resp.status));
         if (result.id) {
           currentReverseJobId = result.id;
           startReversePolling();
@@ -621,6 +653,25 @@
         alert('请求失败: ' + e.message);
       }
     });
+
+    /* Ctrl/Cmd+Enter 快捷启动逆向 Agent（遵守中文输入法组合态） */
+    reverseForm.addEventListener('keydown', function(e) {
+      if (isImeComposing(e)) return;
+      var submitBtn = reverseForm.querySelector('button[type=submit]');
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && submitBtn && !submitBtn.disabled) {
+        e.preventDefault();
+        if (typeof reverseForm.requestSubmit === 'function') reverseForm.requestSubmit();
+        else submitBtn.click();
+      }
+    });
+
+    var revCopyAnalysisBtn = document.getElementById('rev-copy-analysis');
+    if (revCopyAnalysisBtn) {
+      revCopyAnalysisBtn.onclick = function() {
+        var text = (document.getElementById('rev-analysis') || {}).textContent || '';
+        if (text && text !== '--') copyToClipboard(text, revCopyAnalysisBtn);
+      };
+    }
 
     reverseStopBtn.onclick = async function() {
       if (!currentReverseJobId) return;

@@ -133,7 +133,7 @@ class BaseFetcher:
         def check(url: str) -> str | None:
             try:
                 self._validate_target(url)
-            except UnsafeTargetError as exc:
+            except (UnsafeTargetError, ValueError) as exc:
                 return str(exc)
             return None
 

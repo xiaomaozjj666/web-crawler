@@ -167,6 +167,30 @@ def _get_app_fetcher(
     return cache[key]
 
 
+def close_thread_fetchers() -> None:
+    """只关闭当前线程缓存的库级 ``Fetcher`` 并从全局登记表摘除。
+
+    适用于短命请求线程（如 Web UI ``/v1/scrape``）：避免影响并发运行的
+    采集任务线程，同时防止每次请求泄漏一个连接池与 ``_app_fetchers`` 引用。
+    """
+    cache: dict[Any, Any] | None = getattr(_fetchers_local, "cache", None)
+    if not cache:
+        return
+    instances = list(cache.values())
+    cache.clear()
+    instance_ids = {id(f) for f in instances}
+    with _app_fetchers_lock:
+        _app_fetchers[:] = [f for f in _app_fetchers if id(f) not in instance_ids]
+    for fetcher in instances:
+        close = getattr(fetcher, "close", None)
+        if close is None:  # pragma: no cover - 库级 Fetcher 一定有 close
+            continue
+        try:
+            close()
+        except Exception as exc:  # pragma: no cover - 尽力清理，失败不打断收尾
+            _log.warning("failed to close thread fetcher: %s", exc)
+
+
 def close_app_fetchers() -> None:
     """关闭所有线程创建的库级 ``Fetcher``，释放连接池与会话。
 

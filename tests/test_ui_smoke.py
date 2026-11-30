@@ -356,3 +356,30 @@ def test_console_has_no_js_errors(ui_page):
         expect(page.locator(f"#tab-{tab}")).to_have_class(re.compile(r"\bactive\b"))
     page.wait_for_timeout(500)
     assert errors == [], "页面执行期间出现 JS 错误：\n" + "\n".join(errors)
+
+
+def test_dark_theme_persists_without_fouc_and_captcha_empty_submit_no_error(ui_page):
+    """明暗主题切换后刷新即刻带 data-theme=dark；验证码空提交不再抛 capSetStatus ReferenceError。"""
+    page, errors = ui_page
+    page.click(".theme-toggle")
+    assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "dark"
+    page.reload(wait_until="domcontentloaded")
+    assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "dark"
+
+    page.click("#tabbtn-captcha")
+    page.click("#cap-page-btn")
+    expect(page.locator("#cap-page-status")).to_have_text("请输入目标页面 URL")
+    assert errors == [], "主题/验证码交互出现 JS 错误：\n" + "\n".join(errors)
+
+
+def test_narrow_viewport_all_tabs_zero_horizontal_overflow(chromium, ui_server):
+    """390×844 窄屏下切换全部 4 个页签均无横向滚动条、无 JS 错误。"""
+    with _open_ui(chromium, ui_server, width=390, height=844) as (page, errors):
+        for tab in ("crawler", "captcha", "reverse", "history"):
+            page.click(f"#tabbtn-{tab}")
+            expect(page.locator(f"#tab-{tab}")).to_have_class(re.compile(r"\bactive\b"))
+            overflow = page.evaluate(
+                "() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})"
+            )
+            assert overflow["sw"] <= overflow["cw"], f"tab={tab} 横向溢出: {overflow}"
+        assert errors == [], "窄屏切页出现 JS 错误：\n" + "\n".join(errors)

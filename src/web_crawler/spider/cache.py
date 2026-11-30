@@ -320,17 +320,22 @@ class CacheMiddleware(DownloaderMiddleware):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("version") != _META_VERSION:
                 raise ParseError(f"unsupported cache meta version: {meta.get('version')!r}")
-            body = self._read_body(key)
             stored_at = float(meta["stored_at"])
             status = int(meta["status"])
             url = str(meta["url"])
-        except (OSError, ValueError, TypeError, KeyError, zlib.error) as exc:
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             # json.JSONDecodeError 是 ValueError 子类，已在覆盖范围内
             logger.warning("corrupt cache entry %s (%s): treating as miss", meta_path.name, exc)
             self._remove(key)
             return None
         if self.ttl is not None and (age := time.time() - stored_at) > self.ttl:
             logger.debug("cache expired for %s (age %.1fs > ttl %.1fs)", url, age, self.ttl)
+            self._remove(key)
+            return None
+        try:
+            body = self._read_body(key)
+        except (OSError, ValueError, zlib.error) as exc:
+            logger.warning("corrupt cache entry %s (%s): treating as miss", meta_path.name, exc)
             self._remove(key)
             return None
         headers = {str(k): str(v) for k, v in (meta.get("headers") or {}).items()}
@@ -366,7 +371,10 @@ class CacheMiddleware(DownloaderMiddleware):
             )
         compressed = body_path.read_bytes()
         dec = zlib.decompressobj()
-        out = bytearray()
+        chunks: list[bytes] = []
+        append = chunks.append
+        out_size = 0
+        max_size = self.max_body_size
         pos = 0
         total = len(compressed)
         while pos < total or dec.unconsumed_tail:
@@ -376,14 +384,21 @@ class CacheMiddleware(DownloaderMiddleware):
             else:
                 chunk = compressed[pos : pos + _DECOMP_CHUNK]
                 pos += _DECOMP_CHUNK
-            out += dec.decompress(chunk, _DECOMP_CHUNK)
-            if len(out) > self.max_body_size:
-                raise ParseError(
-                    f"decompressed body size {len(out)} exceeds max_body_size {self.max_body_size}"
-                )
+            piece = dec.decompress(chunk, _DECOMP_CHUNK)
+            if piece:
+                out_size += len(piece)
+                if out_size > max_size:
+                    raise ParseError(
+                        f"decompressed body size {out_size} exceeds max_body_size {max_size}"
+                    )
+                append(piece)
         if not dec.eof or dec.unused_data:
             raise ParseError("truncated or padded zlib stream in cache body")
-        return bytes(out)
+        if not chunks:
+            return b""
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
 
     def _remove(self, key: str) -> None:
         """尽力删除一个条目的两个文件（best-effort，失败仅告警）。"""

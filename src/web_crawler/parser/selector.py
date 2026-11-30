@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from functools import lru_cache
 from typing import Any, Pattern  # noqa: UP035
@@ -33,9 +34,11 @@ from .._types import Attrs, ResultList, Selectors, TextHandler
 from ..exceptions import InvalidStateError
 from .adaptive import (
     AdaptiveStorage,
+    _fingerprint_dict,
+    _ignored_attributes,
+    _score_dicts,
     best_match,
     compute_fingerprint,
-    similarity_score,
 )
 from .storage import DEFAULT_DB_PATH
 
@@ -76,12 +79,15 @@ def _split_attr_pseudo(selector: str) -> tuple[str, str | None]:
 
 # 模块级默认存储（惰性创建，让模块导入保持轻量）。
 _default_storage: AdaptiveStorage | None = None
+_default_storage_lock = threading.Lock()
 
 
 def _get_default_storage() -> AdaptiveStorage:
     global _default_storage
     if _default_storage is None:
-        _default_storage = AdaptiveStorage(DEFAULT_DB_PATH)
+        with _default_storage_lock:
+            if _default_storage is None:
+                _default_storage = AdaptiveStorage(DEFAULT_DB_PATH)
     return _default_storage
 
 
@@ -144,6 +150,30 @@ class Adaptors:
             ignore_attributes=self._ignore_attributes,
         )
 
+    def find_adaptive_in_root(
+        self,
+        identifier: str,
+        root: etree._Element,
+        threshold: float = 0.5,
+    ) -> tuple[etree._Element | None, float]:
+        """在 ``root`` 子树中重定位 ``identifier``，已知 tag 时走 lxml C 级按标签迭代。"""
+        record = self.storage.load(self.domain, identifier)
+        if not record:
+            return None, 0.0
+        tag = record.get("tag")
+        if tag:
+            candidates = list(root.iter(tag))
+            if not candidates:
+                return None, 0.0
+        else:
+            candidates = [el for el in root.iter() if isinstance(el.tag, str)]
+        return best_match(
+            candidates,
+            record["fingerprint"],
+            threshold,
+            ignore_attributes=self._ignore_attributes,
+        )
+
     def find_similar(
         self,
         reference: etree._Element,
@@ -152,21 +182,15 @@ class Adaptors:
         limit: int = 10,
         ignore_attributes: Iterable[str] | str | None = None,
     ) -> list[tuple[etree._Element, float]]:
-        ignored = (
-            self._ignore_attributes
-            if ignore_attributes is None
-            else (
-                (ignore_attributes,)
-                if isinstance(ignore_attributes, str)
-                else tuple(ignore_attributes)
-            )
+        ignored = _ignored_attributes(
+            self._ignore_attributes if ignore_attributes is None else ignore_attributes
         )
-        ref_fp = compute_fingerprint(reference, ignored)
+        ref_dict = _fingerprint_dict(reference, ignored)
         scored: list[tuple[etree._Element, float]] = []
         for cand in candidates:
-            if cand is reference:
+            if cand is reference or not isinstance(cand.tag, str):
                 continue
-            score = similarity_score(ref_fp, compute_fingerprint(cand, ignored))
+            score = _score_dicts(ref_dict, _fingerprint_dict(cand, ignored))
             if score >= threshold:
                 scored.append((cand, score))
         scored.sort(key=lambda item: item[1], reverse=True)
@@ -560,12 +584,13 @@ class Selector:
             )
         else:
             # 自适应模式关闭时的无状态兜底。
-            ref_fp = compute_fingerprint(ref_el, ignored)
+            ignored_set = _ignored_attributes(ignored)
+            ref_dict = _fingerprint_dict(ref_el, ignored_set)
             scored = []
             for cand in self._element.iter():
                 if cand is ref_el or not isinstance(cand.tag, str):
                     continue
-                score = similarity_score(ref_fp, compute_fingerprint(cand, ignored))
+                score = _score_dicts(ref_dict, _fingerprint_dict(cand, ignored_set))
                 if score >= threshold:
                     scored.append((cand, score))
             scored.sort(key=lambda item: item[1], reverse=True)
@@ -733,8 +758,7 @@ class Selector:
 
     def _adaptive_lookup(self, identifier: str, threshold: float) -> etree._Element | None:
         assert self._adaptors is not None
-        candidates = [el for el in self._element.iter() if isinstance(el.tag, str)]
-        element, _score = self._adaptors.find_adaptive(identifier, candidates, threshold)
+        element, _score = self._adaptors.find_adaptive_in_root(identifier, self._element, threshold)
         return element
 
     # -- 便捷方法 -------------------------------------------------------------

@@ -29,6 +29,7 @@ r"""SitemapSpider —— sitemap.xml 驱动的爬虫（对标 Scrapy SitemapSpid
 from __future__ import annotations
 
 import gzip
+import io
 import logging
 import re
 import zlib
@@ -52,11 +53,31 @@ logger = logging.getLogger(__name__)
 _PARSE_SITEMAP = "_parse_sitemap"
 
 
-def _sitemap_body(content: bytes) -> bytes:
-    """按 gzip magic 解包 sitemap 内容（.gz sitemap 常见，站点可能整站压缩）。"""
-    if content[:2] == b"\x1f\x8b":
-        return gzip.decompress(content)
-    return content
+# gzip sitemap 解压输出上限（64 MiB，防 gzip bomb；标准 sitemap 规范上限为 50 MiB）
+_MAX_SITEMAP_BYTES = 64 * 1024 * 1024
+_SITEMAP_CHUNK_BYTES = 64 * 1024
+
+
+def _sitemap_body(content: bytes, *, max_bytes: int = _MAX_SITEMAP_BYTES) -> bytes:
+    """按 gzip magic 分块解包 sitemap 内容，带输出字节上限（防 gzip bomb）。"""
+    if content[:2] != b"\x1f\x8b":
+        return content
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(content)) as gz:
+        while True:
+            piece = gz.read(_SITEMAP_CHUNK_BYTES)
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise zlib.error(f"decompressed sitemap exceeds {max_bytes} bytes")
+            chunks.append(piece)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    return b"".join(chunks)
 
 
 def _iter_child_locs(root: etree._Element, child: str) -> Iterator[str]:

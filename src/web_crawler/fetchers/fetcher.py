@@ -729,8 +729,16 @@ class _FetcherCore(BaseFetcher):
         self._validate_target(next_url)
         next_headers = headers
 
-        if urlparse(next_url).netloc != urlparse(current_url).netloc:
-            next_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        src = urlparse(current_url)
+        dst = urlparse(next_url)
+        cross_origin = dst.netloc.lower() != src.netloc.lower()
+        downgrade = src.scheme.lower() == "https" and dst.scheme.lower() != "https"
+        if cross_origin or downgrade:
+            next_headers = {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in {"authorization", "proxy-authorization", "cookie"}
+            }
         # 303 恒转 GET；301/302 的 POST 也转 GET（与浏览器/curl 默认一致）
         new_method: str | None = None
         if status == 303 or (status in (301, 302) and method == "POST"):
@@ -1384,7 +1392,11 @@ class Fetcher(_FetcherCore):
             self._session = None
         if self._async_session is not None:
             try:
-                await self._async_session.close()
+                aclose_fn = getattr(self._async_session, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
+                else:
+                    await self._async_session.close()
             except Exception:
                 pass
             self._async_session = None
@@ -1507,7 +1519,11 @@ class AsyncFetcher(_FetcherCore):
             self._session = None
         if self._async_session is not None:
             try:
-                await self._async_session.close()
+                aclose_fn = getattr(self._async_session, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
+                else:
+                    await self._async_session.close()
             except Exception:
                 pass
             self._async_session = None

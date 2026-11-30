@@ -301,16 +301,17 @@ class ReverseJobState:
 
     def job_summary(self) -> dict[str, object]:
         """返回任务列表所需的最小字段（用于 /reverse/jobs）。"""
-        return {
-            "id": self.id,
-            "url": self.url,
-            "task": self.task,
-            "status": self.status,
-            "created_at": self.created_at,
-            "current_step": self.current_step,
-            "max_steps": self.max_steps,
-            "success": self.success,
-        }
+        with self.state_lock:
+            return {
+                "id": self.id,
+                "url": self.url,
+                "task": self.task,
+                "status": self.status,
+                "created_at": self.created_at,
+                "current_step": self.current_step,
+                "max_steps": self.max_steps,
+                "success": self.success,
+            }
 
 
 class JobWriter(io.StringIO):

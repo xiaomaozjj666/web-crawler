@@ -3,13 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Web Crawler 控制台</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%233b82f6' stroke-width='2'/%3E%3Cellipse cx='16' cy='16' rx='4.5' ry='9' fill='none' stroke='%2338bdf8' stroke-width='1.5'/%3E%3Cline x1='7' y1='16' x2='25' y2='16' stroke='%2338bdf8' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='2.4' fill='%2322c55e'/%3E%3C/svg%3E">
+  <script>(function(){try{if(localStorage.getItem('crawler-theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(_){}})();</script>
   <style>
     :root {
       --bg: #f6f7f9; --card: #fff; --border: #e3e7ee; --text: #111827;
       --muted: #5b6472; --input-bg: #fff; --log-bg: #111827; --log-text: #e5e7eb;
-      --primary: #2563eb; --primary-hover: #1d4ed8; --danger: #b91c1c;
+      --primary: #2563eb; --primary-hover: #1d4ed8; --accent: var(--primary); --danger: #b91c1c;
       --bar-bg: #e5e7eb; --bar-fill: #16a34a;
       --accent-purple: #a855f7; --accent-orange: #f97316; --accent-blue: #3b82f6;
       --accent-green: #22c55e; --accent-yellow: #eab308; --accent-red: #ef4444;
@@ -34,7 +36,7 @@
     body { margin: 0; background: var(--bg); color: var(--text); font-family: "Microsoft YaHei", Arial, sans-serif; }
     main { max-width: 1340px; margin: 20px auto; padding: 0 18px; }
     h1 { font-size: 26px; margin: 0 0 6px; }
-    .page-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; }
 
     /* Tab 栏（窄屏允许换行，避免文字裁切） */
     .tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 2px solid var(--border); margin-bottom: 18px; align-items: flex-end; }
@@ -99,6 +101,18 @@
     .btn-primary:hover { background: var(--primary-hover); }
     .btn-secondary { background: #475569; color: white; }
     .btn-danger { background: var(--danger); color: white; }
+    .btn-toolbar { padding: 7px 14px; font-weight: 600; font-size: 13px; background: var(--bg-card); color: var(--text); border: 1px solid var(--border); }
+    .btn-toolbar:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+    .btn-copy { padding: 4px 10px; font-size: 12px; }
+    .pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .captcha-panel { max-width: 980px; }
+    .captcha-card { border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0; background: var(--card); }
+    .captcha-card legend { font-weight: 600; font-size: 14px; padding: 0 6px; }
+    .captcha-result-pre { margin-top: 10px; padding: 12px; min-height: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; display: none; }
+    .cap-table { width: 100%; font-size: 13px; border-collapse: collapse; background: var(--card); }
+    .cap-table th, .cap-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    .cap-table th { white-space: nowrap; color: var(--muted); border-bottom-width: 2px; }
+    .cap-table td.cap-url { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     .progress-wrap { margin-top: 18px; background: var(--bar-bg); border-radius: 999px; height: 16px; overflow: hidden; }
     .progress-bar { width: 0%; height: 100%; background: var(--bar-fill); transition: width .25s ease; border-radius: 999px; }
@@ -154,7 +168,7 @@
     .reverse-left fieldset input[type=number] { padding: 6px 8px; font-size: 12px; }
 
     /* 状态栏 */
-    .reverse-status-bar { display: flex; align-items: center; gap: 16px; padding: 8px 12px; background: var(--bg); border-radius: 6px; margin-bottom: 12px; }
+    .reverse-status-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 8px 12px; background: var(--bg); border-radius: 6px; margin-bottom: 12px; }
     .step-counter { font-size: 14px; color: var(--muted); }
     .step-counter strong { color: var(--text); font-size: 16px; }
     .status-badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
@@ -320,6 +334,9 @@
       .results-head input { flex: 1 1 100%; order: 3; }
       .results-head .btn-close { order: 2; }
       .table-hint { display: block; }
+      .task-card { flex-wrap: wrap; align-items: flex-start; }
+      .task-card .task-actions { width: 100%; flex-wrap: wrap; }
+      .task-card .task-actions button { min-height: 36px; }
     }
 
     /* 滚动条美化 */
@@ -332,7 +349,7 @@
       .reverse-grid { grid-template-columns: 1fr; }
       .reverse-left, .reverse-right { max-height: none; }
     }
-    @media (max-width: 760px) { .row, .grid { grid-template-columns: 1fr 1fr; } .result-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 760px) { .row, .grid { grid-template-columns: 1fr 1fr; } .row-spacer { display: none; } .result-grid { grid-template-columns: 1fr; } }
     @media (max-width: 480px) { .row, .grid { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -388,7 +405,7 @@
           <div class="row" style="margin-top:14px">
             <div><label for="timeout">超时秒数</label><input id="timeout" name="timeout" type="number" min="1" value="30"></div>
             <div><label for="max_bytes">单文件上限（字节，0 = 不限）</label><input id="max_bytes" name="max_bytes" type="number" min="0" value="0"></div>
-            <div></div><div></div>
+            <div class="row-spacer"></div><div class="row-spacer"></div>
           </div>
 
           <details id="crawler-request-settings" class="section">
@@ -475,7 +492,10 @@
         </form>
 
         <section class="crawl-monitor" aria-labelledby="crawl-monitor-title">
-          <h2 id="crawl-monitor-title">运行日志</h2>
+          <div class="pane-head">
+            <h2 id="crawl-monitor-title">运行日志</h2>
+            <button type="button" id="copy-crawl-log" class="btn-toolbar btn-copy" aria-label="复制运行日志">复制日志</button>
+          </div>
           <p id="crawl-target" class="hint" hidden></p>
           <pre id="log" class="log-empty" aria-labelledby="crawl-monitor-title">开始采集后，日志将在这里更新。</pre>
         </section>
@@ -484,40 +504,49 @@
 
     <!-- ========== Tab: 验证码识别 ========== -->
     <div id="tab-captcha" class="tab-content" role="tabpanel" aria-labelledby="tabbtn-captcha">
-      <div class="captcha-panel" style="max-width: 980px;">
+      <div class="captcha-panel">
         <h2>验证码识别</h2>
         <p style="color: var(--muted); font-size: 13px;">
           两种模式：<b>页面识别</b>（Camoufox 打开目标页，自动检测类型并求解，约 1-3 分钟）；
           <b>图片识别</b>（本地图片文本 / 数学运算，秒级）。
         </p>
 
-        <fieldset style="border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0;">
-          <legend style="font-weight: 600; font-size: 14px;">页面识别（一键式）</legend>
-          <label style="display: block; margin: 10px 0 5px; font-size: 13px;">目标页面 URL</label>
-          <input id="cap-page-url" type="text" placeholder="https://example.com/login" style="width: 100%; padding: 9px 12px; font-size: 13px;" />
-          <label style="display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 13px;">
+        <fieldset class="captcha-card">
+          <legend>页面识别（一键式）</legend>
+          <label for="cap-page-url" style="margin: 10px 0 5px; font-size: 13px;">目标页面 URL</label>
+          <input id="cap-page-url" type="text" placeholder="https://example.com/login" />
+          <label class="check" style="margin: 10px 0; font-size: 13px;">
             <input id="cap-page-headless" type="checkbox" /> 无头模式（默认有头，行为更真实）
           </label>
-          <button id="cap-page-btn" class="btn" style="padding: 9px 18px; font-size: 13px;">开始识别</button>
-          <div id="cap-page-status" style="margin-top: 10px; font-size: 13px; color: var(--muted);"></div>
-          <pre id="cap-page-result" style="margin-top: 10px; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; white-space: pre-wrap; display: none;"></pre>
+          <div class="tool-actions" style="margin: 8px 0 0;">
+            <button id="cap-page-btn" type="button" class="btn-primary">开始识别</button>
+            <button id="cap-page-copy" type="button" class="btn-toolbar btn-copy" hidden aria-label="复制页面识别结果">复制结果</button>
+          </div>
+          <div id="cap-page-status" role="status" aria-live="polite" style="margin-top: 10px; font-size: 13px; color: var(--muted);"></div>
+          <pre id="cap-page-result" class="captcha-result-pre" tabindex="0" aria-label="页面验证码识别结果"></pre>
         </fieldset>
 
-        <fieldset style="border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 14px 0;">
-          <legend style="font-weight: 600; font-size: 14px;">图片识别（文本 / 数学）</legend>
-          <input id="cap-img-file" type="file" accept="image/png,image/jpeg,image/webp" style="font-size: 13px;" />
-          <label style="display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 13px;">
+        <fieldset class="captcha-card">
+          <legend>图片识别（文本 / 数学）</legend>
+          <label for="cap-img-file" style="margin: 6px 0 6px; font-size: 13px;">验证码图片文件（PNG / JPEG / WebP）</label>
+          <input id="cap-img-file" type="file" accept="image/png,image/jpeg,image/webp" style="font-size: 13px; max-width: 100%;" />
+          <label class="check" style="margin: 10px 0; font-size: 13px;">
             <input id="cap-img-math" type="checkbox" /> 数学运算验证码（输出算式答案）
           </label>
-          <button id="cap-img-btn" class="btn" style="padding: 9px 18px; font-size: 13px;">识别图片</button>
-          <div id="cap-img-result" style="margin-top: 10px; font-size: 14px; font-weight: 600;"></div>
+          <div class="tool-actions" style="margin: 8px 0 0;">
+            <button id="cap-img-btn" type="button" class="btn-primary">识别图片</button>
+            <button id="cap-img-copy" type="button" class="btn-toolbar btn-copy" hidden aria-label="复制图片识别答案">复制答案</button>
+          </div>
+          <div id="cap-img-result" role="status" aria-live="polite" style="margin-top: 10px; font-size: 14px; font-weight: 600;"></div>
         </fieldset>
 
         <h3 style="margin-top: 20px;">识别历史</h3>
-        <table id="cap-jobs" style="width: 100%; font-size: 13px; border-collapse: collapse;">
-          <thead><tr><th style="text-align:left;">时间</th><th style="text-align:left;">URL</th><th style="text-align:left;">状态</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="results-table-wrap">
+          <table id="cap-jobs" class="cap-table" aria-label="验证码识别历史">
+            <thead><tr><th scope="col">时间</th><th scope="col">URL</th><th scope="col">状态</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -695,6 +724,7 @@
           </div>
           <details>
             <summary>完整 Analysis</summary>
+            <div class="tool-actions"><button type="button" id="rev-copy-analysis" class="btn-toolbar btn-copy" aria-label="复制分析结果">复制 Analysis</button></div>
             <pre id="rev-analysis">--</pre>
           </details>
           <div class="screenshot-section" id="rev-screenshot-section">
@@ -755,6 +785,7 @@
           <button type="button" class="btn-toolbar" id="reuse-task-config" hidden>载入本次采集配置</button>
           <details id="results-log-details">
             <summary>运行日志</summary>
+            <div class="tool-actions"><button type="button" id="copy-results-log" class="btn-toolbar btn-copy" aria-label="复制历史任务日志">复制日志</button></div>
             <pre id="results-log" tabindex="0" aria-label="运行日志内容"></pre>
           </details>
         </div>
@@ -767,7 +798,7 @@
           <span id="results-source-url"></span>
           <button id="clear-results-source" type="button" class="btn-toolbar">查看全部资源</button>
         </div>
-        <input id="results-search" type="search" placeholder="搜索 URL、路径或类型" aria-label="搜索采集结果" oninput="resultsPaneTouched = true; loadResults(1)">
+        <input id="results-search" type="search" placeholder="搜索 URL、路径或类型" aria-label="搜索采集结果">
         <div class="results-table-wrap">
           <table id="results-table" class="results-table">
             <thead>
@@ -824,14 +855,17 @@
             <button type="button" id="extraction-resources" class="btn-secondary">查看该页资源</button>
             <details id="extraction-text-details" open>
               <summary>正文</summary>
+              <div class="tool-actions"><button type="button" id="copy-extraction-text" class="btn-toolbar btn-copy" aria-label="复制页面正文">复制正文</button></div>
               <pre id="extraction-text" tabindex="0" aria-label="页面正文"></pre>
             </details>
             <details id="extraction-data-details">
               <summary>结构化数据</summary>
+              <div class="tool-actions"><button type="button" id="copy-extraction-data" class="btn-toolbar btn-copy" aria-label="复制结构化数据">复制 JSON</button></div>
               <pre id="extraction-data" tabindex="0" aria-label="结构化数据内容"></pre>
             </details>
             <details id="extraction-rule-result" hidden>
               <summary>字段规则结果</summary>
+              <div class="tool-actions"><button type="button" id="copy-extraction-rule" class="btn-toolbar btn-copy" aria-label="复制字段规则结果">复制 JSON</button></div>
               <pre id="extraction-rule-output" tabindex="0" aria-label="字段规则结果内容"></pre>
             </details>
           </article>

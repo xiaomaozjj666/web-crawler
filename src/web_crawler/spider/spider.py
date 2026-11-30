@@ -441,16 +441,22 @@ class Spider:
         账本的旧行为），autothrottle / robots 胜出取请求 host（两者都按
         host 生效，记账粒度一致）。
         """
-        delay, key = self._domain_delay_for(url)
-        if self.autothrottle is not None or self.respect_robots:
+        if self.per_domain_delay:
+            delay, key = self._domain_delay_for(url)
+        else:
+            delay, key = 0.0, ""
+        autothrottle = self.autothrottle
+        respect_robots = self.respect_robots
+        if autothrottle is not None or respect_robots:
             host = _throttle_host(url)
-            if self.autothrottle is not None:
-                at_delay = self.autothrottle.get_delay(host)
+            if autothrottle is not None:
+                at_delay = autothrottle.get_delay(host)
                 if at_delay > delay:
                     delay, key = at_delay, host
-            robots_delay = self._robots_crawl_delay(url)
-            if robots_delay is not None and robots_delay > delay:
-                delay, key = robots_delay, host
+            if respect_robots:
+                robots_delay = self._robots_crawl_delay(url)
+                if robots_delay is not None and robots_delay > delay:
+                    delay, key = robots_delay, host
         return delay, key
 
     async def _throttle_delay_for_async(self, url: str) -> tuple[float, str]:
@@ -1142,8 +1148,13 @@ class Spider:
                     self.stats.items_scraped += 1
                     yield item
         finally:
-            for leftover in pending:
-                leftover.cancel()
+            if pending:
+                for leftover in pending:
+                    leftover.cancel()
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:  # pragma: no cover - 外层取消时的兜底
+                    pass
             self.stats.end_time = time.monotonic()
             if self.autothrottle is not None:
                 self.stats.autothrottle = self.autothrottle.stats()

@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import logging
 import re
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -54,6 +56,13 @@ from ._ui_state import (
 _log = logging.getLogger(__name__)
 # /v1/scrape 的 JSON 请求体上限（只含 url + 布尔开关，正常远小于 1 KiB）
 _SCRAPE_MAX_BODY_BYTES = 64 * 1024
+# 常规表单请求体上限（兼容 /captcha/image base64 图片上传，同时防止超大请求体 OOM）
+_FORM_MAX_BODY_BYTES = 16 * 1024 * 1024
+
+# GZip 压缩阈值与级别（level 5 兼顾压缩率与 CPU 开销）
+_GZIP_MIN_BYTES = 1024
+_GZIP_LEVEL = 5
+_COMPRESSIBLE_PREFIXES = ("text/", "application/javascript", "application/json")
 
 # 前端静态资源：页面的 <script src="/static/js/..."> 从这里取（与页面模板同根）。
 # 路由用「单段文件名」白名单匹配，天然排除 ../ 之类路径穿越；
@@ -63,6 +72,61 @@ _STATIC_JS_CONTENT_TYPE = "application/javascript; charset=utf-8"
 # 本地工具 UI 的 js 与 Python 版本同步发布、URL 不带指纹：走 no-cache 强制
 # 每次用 ETag 复验（未改动回 304），既不缓存旧脚本也不重复传主体。
 _STATIC_CACHE_CONTROL = "no-cache"
+
+# 静态资源内存缓存（按 mtime_ns + size 校验，免去每次读盘与重算 SHA-256 / gzip）
+_STATIC_JS_CACHE: dict[str, tuple[int, int, bytes, str, bytes]] = {}
+_STATIC_JS_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: tuple[str, str, bytes, str, bytes] | None = None
+_INDEX_CACHE_LOCK = threading.Lock()
+
+
+def _accepts_gzip(header_value: str | None) -> bool:
+    """检查请求头 Accept-Encoding 是否允许 gzip（尊重 q=0 显式拒绝）。"""
+    if not header_value:
+        return False
+    for item in header_value.split(","):
+        parts = [p.strip().lower() for p in item.split(";")]
+        if not parts or parts[0] != "gzip":
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            return True
+    return False
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """按 RFC 9110 弱等价比对 If-None-Match 与当前 ETag。"""
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for token in if_none_match.split(","):
+        cand = token.strip()
+        if cand == "*" or cand.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
+def _render_index_cached() -> tuple[bytes, str, bytes]:
+    """返回首页 HTML 的 (raw, etag, gzip_bytes)，模板与关键词不变时零拷贝复用。"""
+    global _INDEX_CACHE
+    with _INDEX_CACHE_LOCK:
+        if _INDEX_CACHE is not None and (
+            _INDEX_CACHE[0] == PAGE and _INDEX_CACHE[1] == DEFAULT_BLOCK_KEYWORDS
+        ):
+            return _INDEX_CACHE[2], _INDEX_CACHE[3], _INDEX_CACHE[4]
+    raw = PAGE.replace("{block_keywords}", DEFAULT_BLOCK_KEYWORDS).encode("utf-8")
+    etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+    gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL) if len(raw) >= _GZIP_MIN_BYTES else b""
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE = (PAGE, DEFAULT_BLOCK_KEYWORDS, raw, etag, gz)
+    return raw, etag, gz
+
 
 # Host 头主机部分的合法形式：括号 IPv6 字面量（[::1] / [fe80::1%12]）
 # 或常规 reg-name / IPv4（字母数字点横线）。含 / \ ? # @ : 等保留字符的
@@ -172,6 +236,18 @@ def _pagination(query: dict[str, list[str]], default_size: int) -> tuple[int, in
 
 
 class Handler(BaseHTTPRequestHandler):
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._sec_headers_added = False
+        super().send_response(code, message)
+
+    def end_headers(self) -> None:
+        if not getattr(self, "_sec_headers_added", False):
+            self._sec_headers_added = True
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "same-origin")
+        super().end_headers()
+
     def finish(self) -> None:
         try:
             super().finish()
@@ -282,7 +358,10 @@ class Handler(BaseHTTPRequestHandler):
             url: object = body.get("url", query.get("url", [""])[0])
             include: object = body.get("include_html", query.get("include_html", [""])[0])
         else:
-            form = self.read_form(keep_blank_values=True)
+            try:
+                form = self.read_form(keep_blank_values=True, max_bytes=_SCRAPE_MAX_BODY_BYTES)
+            except ValueError as exc:
+                raise ScrapeError(400, "invalid_body", str(exc)) from exc
             url = form.get("url", query.get("url", [""]))[0]
             include = form.get("include_html", query.get("include_html", [""]))[0]
         if not isinstance(url, str):
@@ -329,12 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                 _truthy_flag(query.get("include_html", [""])[0]),
             )
             return
-        if self.path in {"/", "/index.html"}:
-            self.respond(
-                200,
-                PAGE.replace("{block_keywords}", DEFAULT_BLOCK_KEYWORDS).encode("utf-8"),
-                "text/html; charset=utf-8",
-            )
+        if path in {"/", "/index.html"}:
+            self._serve_index()
             return
         if path == "/status":
             query = parse_qs(urlparse(self.path).query)
@@ -353,7 +428,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/reverse/status"):
             query = parse_qs(urlparse(self.path).query)
-            rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
+            with REVERSE_JOBS_LOCK:
+                rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
             if not rjob:
                 self.respond_json({"status": "missing", "error": "任务不存在"})
                 return
@@ -362,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/reverse/stream"):
             # SSE 实时推送：建立长连接，把事件增量推给前端
             query = parse_qs(urlparse(self.path).query)
-            rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
+            with REVERSE_JOBS_LOCK:
+                rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
             if not rjob:
                 self.respond_json({"error": "任务不存在"})
                 return
@@ -377,7 +454,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/captcha/status"):
             query = parse_qs(urlparse(self.path).query)
-            cjob = CAPTCHA_JOBS.get(query.get("id", [""])[0])
+            with CAPTCHA_JOBS_LOCK:
+                cjob = CAPTCHA_JOBS.get(query.get("id", [""])[0])
             if not cjob:
                 self.respond_json({"status": "missing", "error": "任务不存在"})
                 return
@@ -392,11 +470,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/reverse/script"):
             # 下载成功路径脚本：返回 JSON，含 Content-Disposition
             query = parse_qs(urlparse(self.path).query)
-            rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
+            with REVERSE_JOBS_LOCK:
+                rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
             if not rjob:
                 self.respond_json({"error": "任务不存在"})
                 return
-            script = rjob.compiled_script or ""
+            with rjob.state_lock:
+                script = rjob.compiled_script or ""
             if not script:
                 self.respond_json({"error": "无可用脚本"})
                 return
@@ -406,13 +486,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-type", "text/x-python; charset=utf-8")
             self.send_header("content-length", str(len(body)))
             self.send_header("content-disposition", f'attachment; filename="{filename}"')
+            self.send_header("cache-control", "no-store")
             self.end_headers()
             self.wfile.write(body)
             return
         if self.path.startswith("/reverse/screenshot"):
             # 返回 PNG 截图：?id=...&step=N[&error=1]
             query = parse_qs(urlparse(self.path).query)
-            rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
+            with REVERSE_JOBS_LOCK:
+                rjob = REVERSE_JOBS.get(query.get("id", [""])[0])
             if not rjob:
                 self.send_error(404, "Task not found")
                 return  # pragma: no cover - 截图端点防御性 404
@@ -421,15 +503,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 step_num = 0
             want_error = query.get("error", ["0"])[0] == "1"
+            with rjob.state_lock:
+                shots = list(rjob.screenshots)
             # 在 screenshots 列表中查找匹配的截图路径
             shot_path = ""
-            for s in rjob.screenshots:
+            for s in shots:
                 if s.get("step") == step_num and bool(s.get("error")) == want_error:
                     shot_path = s.get("path", "")
                     break
             # 回退：取该 step 的任一截图
             if not shot_path:
-                for s in rjob.screenshots:
+                for s in shots:
                     if s.get("step") == step_num:
                         shot_path = s.get("path", "")
                         break
@@ -441,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(404, "Screenshot file lost")
                 return  # pragma: no cover - 截图端点防御性 404
-            self.respond(200, png, "image/png")
+            self.respond(200, png, "image/png", cache_control="private, max-age=300")
             return
         # ── 任务历史 API ──────────────────────────────────────────
         query = parse_qs(urlparse(self.path).query)
@@ -500,7 +584,10 @@ class Handler(BaseHTTPRequestHandler):
             # 先消费请求体再响应：未读尽的 body + keep-alive 会在 Windows 上
             # 触发连接重置（WinError 10053），客户端收不到 JSON 错误
             self.close_connection = True
-            self.read_form()
+            try:
+                self.read_form()
+            except (ValueError, OSError):  # pragma: no cover - 畸形请求的兜底
+                pass
             self.respond_json({"ok": False, "error": "跨站请求被拒绝"})
             return
         query = parse_qs(urlparse(self.path).query)
@@ -528,7 +615,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/jobs/"):
             task_id = path.split("/jobs/")[1]
-            job = JOBS.get(task_id)
+            with JOBS_LOCK:
+                job = JOBS.get(task_id)
             if job is not None and job.is_active():
                 self.respond_json({"ok": False, "error": "请等待采集结束后再删除记录"})
             else:
@@ -536,9 +624,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(404)  # pragma: no cover
 
-    def read_form(self, *, keep_blank_values: bool = False) -> dict[str, list[str]]:
-        length = int(self.headers.get("content-length", "0"))
-        body = self.rfile.read(length).decode("utf-8", errors="replace")
+    def _read_content_length(self, max_bytes: int | None = None) -> int:
+        """安全解析 Content-Length：拒绝非整数、负值与超限请求体。"""
+        raw = (self.headers.get("content-length") or "0").strip()
+        try:
+            length = int(raw) if raw else 0
+        except ValueError as exc:
+            self.close_connection = True
+            raise ValueError("无效的 Content-Length") from exc
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("请求数据超出大小限制")
+        if max_bytes is not None and length > max_bytes:
+            self.close_connection = True
+            raise ValueError("请求数据超出大小限制")
+        return length
+
+    def read_form(
+        self,
+        *,
+        keep_blank_values: bool = False,
+        max_bytes: int | None = _FORM_MAX_BODY_BYTES,
+    ) -> dict[str, list[str]]:
+        length = self._read_content_length(max_bytes)
+        body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return parse_qs(body, keep_blank_values=keep_blank_values)
 
     def _is_host_allowed(self) -> bool:
@@ -597,10 +706,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_json_body(self, max_bytes: int | None = None) -> object:
         """读取请求体并解析为 JSON；解析失败返回 None。"""
-        length = int(self.headers.get("content-length", "0"))
-        if max_bytes is not None and not 0 <= length <= max_bytes:
-            self.close_connection = True
-            raise ValueError("请求数据超出大小限制")
+        length = self._read_content_length(max_bytes)
+        if not length:
+            return None
         body = self.rfile.read(length).decode("utf-8", errors="replace")
         if not body:
             return None
@@ -614,6 +722,7 @@ class Handler(BaseHTTPRequestHandler):
             status,
             json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             "application/json; charset=utf-8",
+            cache_control="no-store",
         )
 
     def _stream_reverse_sse(self, rjob: ReverseJobState) -> None:
@@ -623,18 +732,21 @@ class Handler(BaseHTTPRequestHandler):
         每 800ms 检查一次事件流，把 ``ts > since`` 的事件以 SSE 格式推送。
         任务进入终态（done/error/cancelled）后发送一个 final 事件并关闭连接。
         """
+        # HTTP/1.0 无 Content-Length 的流式响应必须以关闭连接定界，否则
+        # final/gone/停机返回后 socket 仍保持打开，客户端读流直到超时。
+        self.close_connection = True
         self.send_response(200)
         self.send_header("content-type", "text/event-stream; charset=utf-8")
         self.send_header("cache-control", "no-cache")
-        self.send_header("connection", "keep-alive")
+        self.send_header("connection", "close")
+        self.send_header("x-accel-buffering", "no")
         self.end_headers()
 
-        import time as _time
-
+        shutdown_event = getattr(self.server, "_shutdown_event", None)
         last_ts = 0.0
-        deadline = _time.time() + 3600  # 单连接最多 1 小时，避免泄漏
+        deadline = time.time() + 3600  # 单连接最多 1 小时，避免泄漏
         try:
-            while _time.time() < deadline:
+            while time.time() < deadline:
                 # 检查 job 是否已被清理（新任务达 MAX_REVERSE_JOBS 时可能被移除）
                 with REVERSE_JOBS_LOCK:
                     if rjob.id not in REVERSE_JOBS:
@@ -686,39 +798,116 @@ class Handler(BaseHTTPRequestHandler):
                     # 无新事件时：发送 SSE 保活注释，避免浏览器超时断开
                     self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
-                _time.sleep(0.8)
-        except (BrokenPipeError, ConnectionResetError):  # pragma: no cover - 客户端断开连接时触发
+                if isinstance(shutdown_event, threading.Event):
+                    if shutdown_event.wait(0.8):
+                        return
+                else:
+                    time.sleep(0.8)
+        except (
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            OSError,
+        ):  # pragma: no cover - 客户端断开连接时触发
             # 客户端关闭连接
             return
 
-    def _serve_static_js(self, name: str) -> None:
-        """响应 ``/static/js/<name>``：ETag 复验，未改动回 304。"""
-        try:
-            body = (STATIC_DIR / "js" / name).read_bytes()
-        except OSError:
-            self.send_error(404)
-            return
-        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-        if self.headers.get("If-None-Match") == etag:
+    def _serve_index(self) -> None:
+        """响应 ``/`` 与 ``/index.html``：ETag 复验 + GZip 按需压缩。"""
+        raw, etag, gz = _render_index_cached()
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
             self.send_header("etag", etag)
             self.send_header("cache-control", _STATIC_CACHE_CONTROL)
+            self.send_header("vary", "Accept-Encoding")
             self.end_headers()
             return
+        use_gzip = bool(gz) and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        payload = gz if use_gzip else raw
         self.send_response(200)
-        self.send_header("content-type", _STATIC_JS_CONTENT_TYPE)
-        self.send_header("content-length", str(len(body)))
+        self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("content-length", str(len(payload)))
         self.send_header("cache-control", _STATIC_CACHE_CONTROL)
         self.send_header("etag", etag)
+        self.send_header("vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("content-encoding", "gzip")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
-    def respond(self, status: int, body: bytes, content_type: str) -> None:
+    def _serve_static_js(self, name: str) -> None:
+        """响应 ``/static/js/<name>``：按 mtime/size 缓存，ETag 复验 304 + GZip 压缩。"""
+        asset = STATIC_DIR / "js" / name
+        try:
+            st = asset.stat()
+        except OSError:
+            self.send_error(404)
+            return
+        cache_key = str(asset)
+        with _STATIC_JS_CACHE_LOCK:
+            cached = _STATIC_JS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            raw, etag, gz = cached[2], cached[3], cached[4]
+        else:
+            try:
+                raw = asset.read_bytes()
+            except OSError:  # pragma: no cover - stat 与 read 之间的极端竞态
+                self.send_error(404)
+                return
+            etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+            gz = (
+                gzip.compress(raw, compresslevel=_GZIP_LEVEL)
+                if len(raw) >= _GZIP_MIN_BYTES
+                else b""
+            )
+            with _STATIC_JS_CACHE_LOCK:
+                _STATIC_JS_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, raw, etag, gz)
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            self.send_header("etag", etag)
+            self.send_header("cache-control", _STATIC_CACHE_CONTROL)
+            self.send_header("vary", "Accept-Encoding")
+            self.end_headers()
+            return
+        use_gzip = bool(gz) and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        payload = gz if use_gzip else raw
+        self.send_response(200)
+        self.send_header("content-type", _STATIC_JS_CONTENT_TYPE)
+        self.send_header("content-length", str(len(payload)))
+        self.send_header("cache-control", _STATIC_CACHE_CONTROL)
+        self.send_header("etag", etag)
+        self.send_header("vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("content-encoding", "gzip")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def respond(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        cache_control: str | None = None,
+    ) -> None:
+        compressible = content_type.startswith(_COMPRESSIBLE_PREFIXES)
+        use_gzip = (
+            compressible
+            and len(body) >= _GZIP_MIN_BYTES
+            and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        )
+        payload = gzip.compress(body, compresslevel=_GZIP_LEVEL) if use_gzip else body
         self.send_response(status)
         self.send_header("content-type", content_type)
-        self.send_header("content-length", str(len(body)))
+        self.send_header("content-length", str(len(payload)))
+        if cache_control:
+            self.send_header("cache-control", cache_control)
+        if compressible:
+            self.send_header("vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("content-encoding", "gzip")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def log_message(self, format: str, *args: object) -> None:
         return

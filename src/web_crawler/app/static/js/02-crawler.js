@@ -238,7 +238,7 @@
       catch(e) {
         /* 写入状态行 + 日志区：状态行会被下次 poll 覆盖，日志区持久可见 */
         statusEl.textContent = '操作失败：' + e.message;
-        if (log.textContent) { log.textContent += '\\n操作失败：' + e.message; }
+        if (log.textContent) { log.textContent += '\n操作失败：' + e.message; }
         else { log.textContent = '操作失败：' + e.message; }
       }
     }
@@ -252,3 +252,19 @@
       catch(e) { statusEl.textContent = '打开失败：' + e.message; }
     };
     currentResults.onclick = function() { showResults(jobId, currentJob.url); };
+    /* Ctrl/Cmd+Enter 快捷提交采集表单（遵守中文输入法组合态） */
+    form.addEventListener('keydown', function(e) {
+      if (isImeComposing(e)) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !runButton.disabled) {
+        e.preventDefault();
+        if (typeof form.requestSubmit === 'function') form.requestSubmit();
+        else runButton.click();
+      }
+    });
+    var copyCrawlLogBtn = document.getElementById('copy-crawl-log');
+    if (copyCrawlLogBtn) {
+      copyCrawlLogBtn.onclick = function() {
+        if (log.classList.contains('log-empty')) return;
+        copyToClipboard(log.textContent, copyCrawlLogBtn);
+      };
+    }

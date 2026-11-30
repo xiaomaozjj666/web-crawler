@@ -227,6 +227,53 @@
         '此页没有验证样本。' : '选择一个页面后可验证单页。');
     }
     rulesEditor.oninput = function() { clearAudit(); resetRulePreview(); };
+    rulesEditor.addEventListener('keydown', function(e) {
+      if (isImeComposing(e)) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !validateRules.disabled) {
+        e.preventDefault();
+        validateRules.click();
+      }
+    });
+    /* 资源搜索框：中文输入法组合态不发冗余查询，Esc 先清空再关弹窗 */
+    (function() {
+      var searchInput = document.getElementById('results-search');
+      if (!searchInput) return;
+      var composing = false;
+      searchInput.addEventListener('compositionstart', function() { composing = true; });
+      searchInput.addEventListener('compositionend', function() {
+        composing = false;
+        resultsPaneTouched = true;
+        loadResults(1);
+      });
+      searchInput.addEventListener('input', function(e) {
+        if (composing || (e && e.isComposing)) return;
+        resultsPaneTouched = true;
+        loadResults(1);
+      });
+      searchInput.addEventListener('keydown', function(e) {
+        if (isImeComposing(e)) return;
+        if (e.key === 'Escape' && searchInput.value) {
+          e.preventDefault();
+          e.stopPropagation();
+          searchInput.value = '';
+          resultsPaneTouched = true;
+          loadResults(1);
+        }
+      });
+    })();
+    /* 结果弹窗内快捷复制按钮 */
+    [
+      ['copy-results-log', 'results-log'],
+      ['copy-extraction-text', 'extraction-text'],
+      ['copy-extraction-data', 'extraction-data'],
+      ['copy-extraction-rule', 'extraction-rule-output']
+    ].forEach(function(pair) {
+      var btn = document.getElementById(pair[0]);
+      var target = document.getElementById(pair[1]);
+      if (btn && target) {
+        btn.onclick = function() { copyToClipboard(target.textContent, btn); };
+      }
+    });
     document.getElementById('import-rules').onclick = function() { rulesFile.click(); };
     rulesFile.onchange = async function() {
       if (!this.files.length) return;
@@ -705,8 +752,9 @@
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     }
-    /* Esc 关闭 + Tab 焦点循环 */
+    /* Esc 关闭 + Tab 焦点循环（遵守中文输入法组合态） */
     document.addEventListener('keydown', function(e) {
+      if (isImeComposing(e)) { return; }
       var modal = document.getElementById('results-modal');
       if (!modal.classList.contains('show')) { return; }
       if (e.key === 'Escape') { closeResults(); return; }

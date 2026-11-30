@@ -43,7 +43,11 @@ def dispatch(handler: Handler, path: str, query: dict[str, list[str]]) -> bool:
 
 def _post_captcha_run(handler: Handler) -> None:
     """``POST /captcha/run``：登记一键识别任务并启动执行线程。"""
-    form = handler.read_form()
+    try:
+        form = handler.read_form()
+    except ValueError as exc:
+        handler.respond_json({"ok": False, "error": str(exc)})
+        return
     url = form.get("url", [""])[0].strip()
     headless = form.get("headless", [""])[0] == "1"
     if not url:
@@ -55,8 +59,12 @@ def _post_captcha_run(handler: Handler) -> None:
         CAPTCHA_JOBS[job_id] = cjob
         if len(CAPTCHA_JOBS) > MAX_CAPTCHA_JOBS:
             for jid in list(CAPTCHA_JOBS.keys()):
+                if len(CAPTCHA_JOBS) <= MAX_CAPTCHA_JOBS:
+                    break
                 cj = CAPTCHA_JOBS[jid]
-                if cj.status in ("done", "error"):
+                with cj.state_lock:
+                    terminal = cj.status in ("done", "error")
+                if terminal:
                     del CAPTCHA_JOBS[jid]
     handler._launch_captcha_job(cjob)
     handler.respond_json({"id": job_id, "status": "running"})
@@ -64,7 +72,11 @@ def _post_captcha_run(handler: Handler) -> None:
 
 def _post_captcha_image(handler: Handler) -> None:
     """``POST /captcha/image``：对上传的图片直接做一次识别。"""
-    form = handler.read_form()
+    try:
+        form = handler.read_form()
+    except ValueError as exc:
+        handler.respond_json({"ok": False, "error": str(exc)})
+        return
     image_b64 = form.get("image", [""])[0].strip()
     math_mode = form.get("math", [""])[0] == "1"
     if not image_b64:

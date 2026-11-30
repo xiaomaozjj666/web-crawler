@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import urllib.request
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
@@ -99,11 +100,15 @@ class RobotsPolicy:
         # 原始行与解析器分开存：crawl_delay 需要自行扫描以保证跨版本一致，
         # 而 _cache 的值类型保持与旧版相同（外部预置解析器的用法仍然可用）。
         self._lines: dict[str, list[str]] = {}
+        # Crawl-delay 结果缓存：host -> (解析器对象身份, user_agent, 延迟值)，
+        # 避免每个请求重复扫描整份 robots.txt 文本；外部替换 _cache[host] 时自动失效。
+        self._delay_cache: dict[str, tuple[RobotFileParser, str, float | None]] = {}
         # 异步首次拉取按 host 串行化：并发 worker 未命中缓存时也只外呼一次，
         # 与同步路径「同主机至多一次」的缓存语义保持一致。
         self._async_locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
+    @lru_cache(maxsize=1024)
     def _host(url: str) -> str:
         parsed = urlparse(url)
         return f"{parsed.scheme}://{parsed.netloc}"
@@ -170,22 +175,33 @@ class RobotsPolicy:
         rp = await self._parser_for_async(url, fetch_text)
         return rp.can_fetch(self.user_agent, url)
 
-    def _cached_crawl_delay(self, url: str, rp: RobotFileParser) -> float | None:
-        lines = self._lines.get(self._host(url))
+    def _cached_crawl_delay(
+        self, url: str, rp: RobotFileParser, *, host: str | None = None
+    ) -> float | None:
+        host_key = self._host(url) if host is None else host
+        ua = self.user_agent
+        cached = self._delay_cache.get(host_key)
+        if cached is not None and cached[0] is rp and cached[1] == ua:
+            return cached[2]
+        lines = self._lines.get(host_key)
+        result: float | None
         if lines is not None:
-            return _first_crawl_delay(lines, self.user_agent)
-        # 解析器由外部直接预置（没有原始行）：退回标准库语义
-        delay = rp.crawl_delay(self.user_agent)
-        if delay is None:
-            return None
-        # typeshed 把 crawl_delay 标注为 str | None（运行时实为 int|None）
-        try:
-            value = float(delay)
-        except ValueError:
-            return None
-        if value < 0:
-            return None
-        return value
+            result = _first_crawl_delay(lines, ua)
+        else:
+            # 解析器由外部直接预置（没有原始行）：退回标准库语义
+            delay = rp.crawl_delay(ua)
+            if delay is None:
+                result = None
+            else:
+                # typeshed 把 crawl_delay 标注为 str | None（运行时实为 int|None）
+                try:
+                    value = float(delay)
+                except ValueError:
+                    result = None
+                else:
+                    result = None if value < 0 else value
+        self._delay_cache[host_key] = (rp, ua, result)
+        return result
 
     def crawl_delay(self, url: str, fetch_text: Any = None) -> float | None:
         """返回 ``url`` 所在站点 robots.txt 为本 UA 声明的 Crawl-delay（秒）。
@@ -202,17 +218,23 @@ class RobotsPolicy:
         ``fetch_text`` 注入模式与 :meth:`allowed` 一致；缺省时回退模块级
         :func:`fetch_robots_text`（运行时解析，便于测试整体替换）。
         """
-        if fetch_text is None:
-            fetch_text = fetch_robots_text
-        rp = self._parser_for(url, fetch_text)
-        if rp is None:  # pragma: no cover - _parser_for 始终返回 RobotFileParser
-            return None
-        return self._cached_crawl_delay(url, rp)
+        host = self._host(url)
+        rp = self._cache.get(host)
+        if rp is None:
+            if fetch_text is None:
+                fetch_text = fetch_robots_text
+            rp = self._parser_for(url, fetch_text)
+            if rp is None:  # pragma: no cover - _parser_for 始终返回 RobotFileParser
+                return None
+        return self._cached_crawl_delay(url, rp, host=host)
 
     async def crawl_delay_async(self, url: str, fetch_text: Any) -> float | None:
         """异步版 :meth:`crawl_delay`，与允许性检查共享缓存。"""
-        rp = await self._parser_for_async(url, fetch_text)
-        return self._cached_crawl_delay(url, rp)
+        host = self._host(url)
+        rp = self._cache.get(host)
+        if rp is None:
+            rp = await self._parser_for_async(url, fetch_text)
+        return self._cached_crawl_delay(url, rp, host=host)
 
 
 def fetch_robots_text(url: str, timeout: float = 10.0) -> str:

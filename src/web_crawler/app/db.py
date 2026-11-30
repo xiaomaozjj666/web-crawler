@@ -62,7 +62,7 @@ def fail_stale_running_tasks() -> int:
         cur = conn.execute(
             "UPDATE tasks SET status='error', exit_code=1, finished_at=?, error_message=?, "
             "log = COALESCE(log, '') || ? "
-            "WHERE status IN ('running', 'paused', 'cancelling')",
+            "WHERE status IN ('running', 'paused', 'cancelling', 'finishing')",
             (
                 time.time(),
                 "程序退出时任务未完成",
@@ -478,7 +478,7 @@ def get_task(task_id: str) -> dict[str, Any] | None:
         "status": r["status"],
         "exit_code": r["exit_code"],
         "error_message": r["error_message"],
-        "summary": json.loads(r["summary"]),
+        "summary": json.loads(r["summary"]) if r["summary"] else {},
         "log": r["log"],
         "total_resources": r["total_resources"],
         "processed_resources": r["processed_resources"],
@@ -498,9 +498,10 @@ def delete_task(task_id: str) -> bool:
         return cur.rowcount > 0
 
 
-#: 可被批量清理的任务状态：只含终态。running / paused / cancelling 的任务
+#: 可被批量清理的任务状态：只含终态（含 UI 实际写入的 done/partial/skipped
+#: 与历史兼容的 success）。running / paused / cancelling / finishing 的任务
 #: 可能仍有 worker 在写结果、等待恢复或正在取消，任何情况下都不清理。
-_PRUNEABLE_TASK_STATUSES = ("success", "error", "cancelled")
+_PRUNEABLE_TASK_STATUSES = ("success", "done", "partial", "skipped", "error", "cancelled")
 
 
 def prune_finished_tasks(older_than_days: float = 90.0, *, vacuum: bool = False) -> int:

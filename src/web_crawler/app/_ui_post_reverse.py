@@ -50,13 +50,17 @@ def dispatch(handler: Handler, path: str, query: dict[str, list[str]]) -> bool:
 
 def _post_reverse_run(handler: Handler) -> None:
     """``POST /reverse/run``：登记逆向任务并启动执行线程。"""
-    form = handler.read_form()
-    url = form.get("url", [""])[0].strip()
-    task = form.get("task", [""])[0].strip()
-    if not url:
-        handler.respond_json({"ok": False, "error": "URL 不能为空"})
+    try:
+        form = handler.read_form()
+        url = form.get("url", [""])[0].strip()
+        task = form.get("task", [""])[0].strip()
+        if not url:
+            handler.respond_json({"ok": False, "error": "URL 不能为空"})
+            return
+        rev_config: dict[str, Any] = build_reverse_config(form)
+    except ValueError as exc:
+        handler.respond_json({"ok": False, "error": str(exc)})
         return
-    rev_config: dict[str, Any] = build_reverse_config(form)
     job_id = uuid.uuid4().hex[:12]
     rjob = ReverseJobState(
         id=job_id,
@@ -68,11 +72,15 @@ def _post_reverse_run(handler: Handler) -> None:
     )
     with REVERSE_JOBS_LOCK:
         REVERSE_JOBS[job_id] = rjob
-        # 清理已完成的任务
+        # 按最早插入顺序淘汰已完成的旧任务，直到满足上限（不清空全部历史）
         if len(REVERSE_JOBS) > MAX_REVERSE_JOBS:
             for jid in list(REVERSE_JOBS.keys()):
+                if len(REVERSE_JOBS) <= MAX_REVERSE_JOBS:
+                    break
                 rj = REVERSE_JOBS[jid]
-                if rj.status in ("done", "error", "cancelled"):
+                with rj.state_lock:
+                    terminal = rj.status in ("done", "error", "cancelled")
+                if terminal:
                     del REVERSE_JOBS[jid]
     handler._launch_reverse_job(rjob)
     handler.respond_json({"id": job_id, "status": "running"})
@@ -80,7 +88,8 @@ def _post_reverse_run(handler: Handler) -> None:
 
 def _post_reverse_stop(handler: Handler, query: dict[str, list[str]]) -> None:
     """``POST /reverse/stop``：请求停止（库侧 should_stop 消费 stop_event）。"""
-    rstop = REVERSE_JOBS.get(query.get("id", [""])[0])
+    with REVERSE_JOBS_LOCK:
+        rstop = REVERSE_JOBS.get(query.get("id", [""])[0])
     if not rstop:
         handler.respond_json({"ok": False, "message": "任务不存在"})
         return
@@ -97,7 +106,8 @@ def _post_reverse_stop(handler: Handler, query: dict[str, list[str]]) -> None:
 
 def _post_reverse_clear(handler: Handler, query: dict[str, list[str]]) -> None:
     """``POST /reverse/clear``：清空指定任务的运行时数据（保留最终结果）。"""
-    rjob_existing = REVERSE_JOBS.get(query.get("id", [""])[0])
+    with REVERSE_JOBS_LOCK:
+        rjob_existing = REVERSE_JOBS.get(query.get("id", [""])[0])
     if not rjob_existing:
         handler.respond_json({"ok": False, "message": "任务不存在"})
         return
@@ -107,20 +117,29 @@ def _post_reverse_clear(handler: Handler, query: dict[str, list[str]]) -> None:
 
 def _post_reverse_config_export(handler: Handler) -> None:
     """``POST /reverse/config/export``：接收表单，返回 JSON 配置文件下载。"""
-    form = handler.read_form()
-    rev_config = build_reverse_config(form)
+    try:
+        form = handler.read_form()
+        rev_config = build_reverse_config(form)
+    except ValueError as exc:
+        handler.respond_json({"error": str(exc)}, status=400)
+        return
     body = json.dumps(rev_config, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(200)
     handler.send_header("content-type", "application/json; charset=utf-8")
     handler.send_header("content-length", str(len(body)))
     handler.send_header("content-disposition", 'attachment; filename="reverse_config.json"')
+    handler.send_header("cache-control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
 
 
 def _post_reverse_config_import(handler: Handler) -> None:
     """``POST /reverse/config/import``：接收 JSON 配置，返回标准化后的 dict。"""
-    data = handler.read_json_body()
+    try:
+        data = handler.read_json_body(256 * 1024)
+    except ValueError as exc:
+        handler.respond_json({"error": str(exc)}, status=400)
+        return
     if not isinstance(data, dict):
         handler.respond_json({"error": "配置文件必须是 JSON 对象"})
         return

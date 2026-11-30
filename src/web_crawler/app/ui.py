@@ -122,6 +122,9 @@ def main() -> None:
         )
 
     server = ThreadingHTTPServer((_args.host, _args.port), Handler)
+    server.daemon_threads = True
+    shutdown_event = threading.Event()
+    server._shutdown_event = shutdown_event  # type: ignore[attr-defined]
     port = server.server_port
     url = f"http://{_args.host}:{port}"
     if _args.open:
@@ -143,6 +146,8 @@ def main() -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         _log.info("Shutting down...")
+    finally:
+        shutdown_event.set()
         server.server_close()
 
 

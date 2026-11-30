@@ -1,13 +1,72 @@
+    /* ========== 通用交互辅助（IME 防护 + 剪贴板回退） ========== */
+    function isImeComposing(e) {
+      return Boolean(e && (e.isComposing || e.keyCode === 229));
+    }
+    function copyToClipboard(text, btn) {
+      var str = String(text == null ? '' : text);
+      if (!str) return Promise.resolve(false);
+      var flash = function(ok) {
+        if (!btn) return;
+        if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
+        btn.textContent = ok ? '已复制' : '复制失败';
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(function() {
+          btn.textContent = btn.dataset.origText;
+        }, 1500);
+      };
+      var fallbackCopy = function() {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = str;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = document.execCommand('copy');
+          ta.remove();
+          flash(ok);
+          return ok;
+        } catch (_) {
+          flash(false);
+          return false;
+        }
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(str).then(
+          function() { flash(true); return true; },
+          function() { return fallbackCopy(); }
+        );
+      }
+      return Promise.resolve(fallbackCopy());
+    }
+
     /* ========== 主题切换 ========== */
+    function syncThemeButton() {
+      var btn = document.querySelector('.theme-toggle');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(document.documentElement.getAttribute('data-theme') === 'dark'));
+      }
+    }
     (function() {
-      var theme = localStorage.getItem('crawler-theme');
-      if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      try {
+        var theme = localStorage.getItem('crawler-theme');
+        if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (_) {}
+      syncThemeButton();
     })();
     function toggleTheme() {
       var html = document.documentElement;
       var isDark = html.getAttribute('data-theme') === 'dark';
-      if (isDark) { html.removeAttribute('data-theme'); localStorage.setItem('crawler-theme', 'light'); }
-      else { html.setAttribute('data-theme', 'dark'); localStorage.setItem('crawler-theme', 'dark'); }
+      if (isDark) {
+        html.removeAttribute('data-theme');
+        try { localStorage.setItem('crawler-theme', 'light'); } catch (_) {}
+      } else {
+        html.setAttribute('data-theme', 'dark');
+        try { localStorage.setItem('crawler-theme', 'dark'); } catch (_) {}
+      }
+      syncThemeButton();
     }
 
     /* ========== Tab 切换 ========== */
@@ -34,7 +93,9 @@
         tab.focus();
       };
     });
+    var activityTimer = null;
     async function refreshActivity() {
+      clearTimeout(activityTimer);
       try {
         if (document.hidden) return;
         var response = await fetch('/activity', { signal: AbortSignal.timeout(5000) });
@@ -51,9 +112,12 @@
           button.querySelector('span').textContent = '状态不可用';
         });
       } finally {
-        setTimeout(refreshActivity, 5000);
+        activityTimer = setTimeout(refreshActivity, 5000);
       }
     }
+    document.addEventListener('visibilitychange', function() {
+      if (!document.hidden) refreshActivity();
+    });
     refreshActivity();
     /* 页签键盘操作：左右方向键切换（role=tab 的无障碍惯例） */
     document.querySelector('.tabs').addEventListener('keydown', function(e) {

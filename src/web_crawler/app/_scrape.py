@@ -179,6 +179,9 @@ def scrape_page(
         ) from exc
     except Exception as exc:
         raise _fetch_error("抓取失败", exc) from exc
+    finally:
+        # Web UI 请求线程是短命线程，及时释放本线程创建的 Fetcher 连接池（不碰并发采集线程）
+        cr.close_thread_fetchers()
 
     if not _is_page_document(content_type, target):
         # 与采集器同一判定口径：text/html、XML 与 text/plain（部分站点用它

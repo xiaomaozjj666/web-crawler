@@ -120,7 +120,8 @@ def _post_audit_rules(handler: Handler, query: dict[str, list[str]], task_id: st
     except ValueError as exc:
         handler.respond_json({"error": str(exc)}, status=400)
         return
-    job = JOBS.get(task_id)
+    with JOBS_LOCK:
+        job = JOBS.get(task_id)
     if job is not None and job.is_active():
         handler.respond_json({"error": "采集结束后可验证整批样本"}, status=409)
         return
@@ -151,8 +152,8 @@ def _post_audit_rules(handler: Handler, query: dict[str, list[str]], task_id: st
 
 def _post_run(handler: Handler) -> None:
     """``POST /run``：表单参数 → 采集任务。"""
-    form = handler.read_form(keep_blank_values=True)
     try:
+        form = handler.read_form(keep_blank_values=True)
         args = build_args(form)
     except ValueError as exc:
         handler.respond_json({"ok": False, "error": str(exc)})
@@ -180,7 +181,8 @@ def _post_retry(handler: Handler, query: dict[str, list[str]]) -> None:
 
 def _post_control(handler: Handler, path: str, query: dict[str, list[str]]) -> None:
     """``POST /pause|/resume|/cancel``：按 id 控制进行中的采集任务。"""
-    existing = JOBS.get(query.get("id", [""])[0])
+    with JOBS_LOCK:
+        existing = JOBS.get(query.get("id", [""])[0])
     if not existing:
         handler.respond_json({"ok": False, "message": "任务不存在"})
         return
@@ -189,7 +191,11 @@ def _post_control(handler: Handler, path: str, query: dict[str, list[str]]) -> N
 
 def _post_open_output(handler: Handler) -> None:
     """``POST /open-output``：在文件管理器中打开白名单内的输出目录。"""
-    form = handler.read_form()
+    try:
+        form = handler.read_form()
+    except ValueError as exc:
+        handler.respond_json({"ok": False, "message": str(exc)})
+        return
     out_dir = Path(output_path(form.get("out", [DEFAULT_OUTPUT])[0]))
     # 白名单：仅允许打开默认输出目录或已登记任务的输出目录（含子目录），
     # 防止任意路径被 os.startfile 打开/启动（Windows 上可启动可执行文件）
