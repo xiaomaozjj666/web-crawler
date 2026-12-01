@@ -2854,6 +2854,7 @@ def test_fetcher_sync_and_async_evict_blocked_pooled_sessions(
 
     monkeypatch.setattr(fetcher_mod, "HAS_CURL_CFFI", True)
     monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+    monkeypatch.setattr(fetcher_mod, "_load_curl_backend", lambda: (None, None, None, OSError))
 
     created_sync: list[tuple[str | None, Any]] = []
     statuses_sync = iter([403, 200])
