@@ -430,4 +430,85 @@ def _build_full_tool_definitions() -> list[dict]:
             ),
             "inputSchema": {"type": "object", "properties": {}},
         },
+        {
+            "name": "scrape_url",
+            "description": (
+                "抓取单个公开网页 URL 并一次返回标题、结构化 Markdown、链接与页面元数据"
+                "（零落盘、带 SSRF 安全门禁）。支持 fit（DOM 密度剪枝）、query（BM25 查询过滤）、"
+                "citations（去重尾注引用 [label][N] + [N]: url）与 threshold 选项。"
+                f"超长正文默认超过 {_DEFAULT_TEXT_LIMIT} 字符时截断并登记完整证据到 evidence_id，"
+                "可用 inspect_evidence 分页回读。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "目标公开网页 URL（http/https）"},
+                    "fit": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "启用 PruningContentFilter 剪除高链接密度噪音块并输出 fit_markdown",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "可选 BM25 查询词，按相关性筛选正文块到 fit_markdown",
+                    },
+                    "citations": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "把行内链接转换为去重尾注引用并输出 markdown_with_citations / references_markdown",
+                    },
+                    "threshold": {
+                        "type": "number",
+                        "description": "PruningContentFilter 阈值（0.0-1.0，默认 0.48）",
+                    },
+                    "include_html": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "是否在响应中包含原始 HTML（默认 false）",
+                    },
+                    "max_length": {
+                        "type": "integer",
+                        "default": _DEFAULT_TEXT_LIMIT,
+                        "description": (
+                            f"单个文本字段返回的最大字符数（上限 {_MAX_TEXT_LIMIT}，默认 {_DEFAULT_TEXT_LIMIT}）"
+                        ),
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+        {
+            "name": "map_site",
+            "description": (
+                "快速发现目标站点的页面 URL 拓扑（汇总 robots.txt Sitemap:、递归/gzip 站点地图与"
+                "种子页链接，零落盘、全程 SSRF 校验）。支持 search 关键词相关性排序、"
+                "include_subdomains、ignore_sitemap 与 limit（1-5000）。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "站点入口 URL（http/https）"},
+                    "search": {
+                        "type": "string",
+                        "description": "可选关键词，按路径段与 slug 相关性降序排列链接",
+                    },
+                    "include_subdomains": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "是否包含种子主机的子域名链接（默认 false）",
+                    },
+                    "ignore_sitemap": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "跳过 robots.txt 与 sitemap.xml，仅提取种子页链接（默认 false）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 500,
+                        "description": "最大返回链接数（1-5000，默认 500）",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
     ]

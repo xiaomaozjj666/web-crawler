@@ -406,17 +406,41 @@ class _FetcherCore(BaseFetcher):
             return None
         return await pool.acquire_async()
 
-    def _release_pooled(self, handle: SessionHandle | None, *, success: bool) -> None:
-        """归还池化同步会话；请求成败决定其健康计数（连续失败会被池淘汰）。"""
+    @staticmethod
+    def _raw_status_code(raw: Any) -> int | None:
+        code = getattr(raw, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+        if code is not None:
+            try:
+                return int(code)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _release_pooled(
+        self,
+        handle: SessionHandle | None,
+        *,
+        success: bool,
+        status: int | None = None,
+    ) -> None:
+        """归还池化同步会话；把真实 HTTP 状态码透传给池做风控淘汰判定。"""
         pool = self.session_pool
         if handle is not None and pool is not None:
-            pool.release(handle, success=success)
+            pool.release(handle, success=success, status=status)
 
-    async def _release_pooled_async(self, handle: SessionHandle | None, *, success: bool) -> None:
+    async def _release_pooled_async(
+        self,
+        handle: SessionHandle | None,
+        *,
+        success: bool,
+        status: int | None = None,
+    ) -> None:
         """异步版 :meth:`_release_pooled`。"""
         pool = self.session_pool
         if handle is not None and pool is not None:
-            await pool.release_async(handle, success=success)
+            await pool.release_async(handle, success=success, status=status)
 
     # -- 请求头合并 -----------------------------------------------------------
     def _merge_headers(self, per_request: dict[str, str] | None) -> dict[str, str]:
@@ -612,7 +636,9 @@ class _FetcherCore(BaseFetcher):
             except BaseException:
                 await self._release_pooled_async(handle, success=False)
                 raise
-            await self._release_pooled_async(handle, success=True)
+            await self._release_pooled_async(
+                handle, success=True, status=self._raw_status_code(raw)
+            )
             return raw
         # httpx 异步兜底：无代理复用共享会话（或池化会话）；代理客户端按 proxy 缓存复用
         handle = await self._acquire_pooled_async(proxy)
@@ -641,7 +667,7 @@ class _FetcherCore(BaseFetcher):
         except BaseException:
             await self._release_pooled_async(handle, success=False)
             raise
-        await self._release_pooled_async(handle, success=True)
+        await self._release_pooled_async(handle, success=True, status=self._raw_status_code(raw))
         return raw
 
     # -- 共享异步流式原语（download 用；Fetcher 与 AsyncFetcher 共用） --------
@@ -1073,7 +1099,7 @@ class Fetcher(_FetcherCore):
             except BaseException:
                 self._release_pooled(handle, success=False)
                 raise
-            self._release_pooled(handle, success=True)
+            self._release_pooled(handle, success=True, status=self._raw_status_code(raw))
             return raw
         # httpx 兜底：无代理复用共享会话（或池化会话）；代理客户端按 proxy 缓存复用
         handle = self._acquire_pooled(proxy)
@@ -1102,7 +1128,7 @@ class Fetcher(_FetcherCore):
         except BaseException:
             self._release_pooled(handle, success=False)
             raise
-        self._release_pooled(handle, success=True)
+        self._release_pooled(handle, success=True, status=self._raw_status_code(raw))
         return raw
 
     def _send_with_redirects_sync(

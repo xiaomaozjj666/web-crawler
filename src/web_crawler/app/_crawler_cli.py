@@ -280,6 +280,24 @@ Examples:
         action="store_true",
         help="Extract structured Markdown (headings/lists/links/tables/code) into extracted_markdown/.",
     )
+    parser.add_argument(
+        "--fit-markdown",
+        dest="fit_markdown",
+        action="store_true",
+        help=(
+            "Prune noisy/high-link-density boilerplate blocks (PruningContentFilter) when "
+            "extracting Markdown into extracted_markdown/."
+        ),
+    )
+    parser.add_argument(
+        "--markdown-citations",
+        dest="markdown_citations",
+        action="store_true",
+        help=(
+            "Convert inline Markdown links into deduplicated reference citations ([label][N] "
+            "+ [N]: url) when extracting Markdown."
+        ),
+    )
     parser.add_argument("--rules", help="Apply a JSON field rule file to each scanned page.")
     parser.add_argument(
         "--sample", help="Validate rules on a local HTML file. --url labels the result if supplied."

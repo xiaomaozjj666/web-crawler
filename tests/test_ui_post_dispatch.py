@@ -65,6 +65,7 @@ def test_reverse_family_ignores_other_family_paths() -> None:
     handler = _StubHandler()
     for path in (
         "/v1/scrape",
+        "/v1/map",
         "/run",
         "/retry",
         "/pause",
@@ -85,6 +86,7 @@ def test_captcha_family_ignores_other_family_paths() -> None:
     handler = _StubHandler()
     for path in (
         "/v1/scrape",
+        "/v1/map",
         "/run",
         "/retry",
         "/open-output",

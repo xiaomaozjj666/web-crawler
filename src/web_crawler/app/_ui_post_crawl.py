@@ -48,6 +48,9 @@ def dispatch(handler: Handler, path: str, query: dict[str, list[str]]) -> bool:
     if path == "/v1/scrape":
         _post_scrape(handler)
         return True
+    if path == "/v1/map":
+        _post_map(handler)
+        return True
     if path in {"/crawl/config/import", "/crawl/config/export"}:
         _post_crawl_config(handler, path)
         return True
@@ -77,11 +80,34 @@ def dispatch(handler: Handler, path: str, query: dict[str, list[str]]) -> bool:
 def _post_scrape(handler: Handler) -> None:
     """``POST /v1/scrape``：请求体解析与执行沿用 Handler 上 GET 共用的方法。"""
     try:
-        url, include_html = handler._read_scrape_request()
+        req = handler._read_scrape_request()
     except ScrapeError as exc:
         handler._scrape_error(exc, "")
         return
-    handler._run_scrape(url, include_html)
+    handler._run_scrape(
+        str(req["url"]),
+        bool(req["include_html"]),
+        fit=bool(req["fit"]),
+        query=str(req["query"]),
+        citations=bool(req["citations"]),
+        threshold=req["threshold"],
+    )
+
+
+def _post_map(handler: Handler) -> None:
+    """``POST /v1/map``：站点拓扑发现（与 GET 共用参数解析与错误契约）。"""
+    try:
+        req = handler._read_map_request()
+    except ScrapeError as exc:
+        handler._scrape_error(exc, "")
+        return
+    handler._run_map(
+        str(req["url"]),
+        search=str(req["search"]),
+        include_subdomains=bool(req["include_subdomains"]),
+        ignore_sitemap=bool(req["ignore_sitemap"]),
+        limit=req["limit"],
+    )
 
 
 def _post_crawl_config(handler: Handler, path: str) -> None:

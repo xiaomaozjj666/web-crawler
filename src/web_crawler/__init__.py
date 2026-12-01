@@ -82,6 +82,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     # parser / 链接提取
     "Link": ("web_crawler.parser.links", "Link"),
     "LinkExtractor": ("web_crawler.parser.links", "LinkExtractor"),
+    # parser / Markdown 过滤与引用
+    "BM25ContentFilter": ("web_crawler.parser.markdown", "BM25ContentFilter"),
+    "MarkdownResult": ("web_crawler.parser.markdown", "MarkdownResult"),
+    "PruningContentFilter": ("web_crawler.parser.markdown", "PruningContentFilter"),
+    "extract_markdown": ("web_crawler.parser.markdown", "extract_markdown"),
+    "extract_markdown_result": ("web_crawler.parser.markdown", "extract_markdown_result"),
     # fetcher 系列
     "BaseFetcher": ("web_crawler.fetchers._base", "BaseFetcher"),
     "Fetcher": ("web_crawler.fetchers.fetcher", "Fetcher"),
@@ -155,6 +161,7 @@ __all__ = [
     "Attrs",
     "AutoThrottle",
     # fetcher 系列
+    "BM25ContentFilter",
     "BaseFetcher",
     "CacheMiddleware",
     "CamoufoxFetcher",
@@ -186,9 +193,11 @@ __all__ = [
     "LLMResponse",
     "Link",
     "LinkExtractor",
+    "MarkdownResult",
     "OpenAICompatibleProvider",
     "ParseError",
     "ProxyPool",
+    "PruningContentFilter",
     # spider 框架
     "Request",
     # 响应对象
@@ -224,6 +233,8 @@ __all__ = [
     "best_match",
     "compute_fingerprint",
     "detect_block",
+    "extract_markdown",
+    "extract_markdown_result",
     "generate_combined_script",
     # ai
     "get_provider",
@@ -293,6 +304,13 @@ if TYPE_CHECKING:
         similarity_score,
     )
     from .parser.links import Link, LinkExtractor
+    from .parser.markdown import (
+        BM25ContentFilter,
+        MarkdownResult,
+        PruningContentFilter,
+        extract_markdown,
+        extract_markdown_result,
+    )
     from .parser.rules import CoverageReport, ExtractionRules, RuleCoverage
     from .parser.selector import Adaptors, Selector
     from .parser.visual import VisualExtractor

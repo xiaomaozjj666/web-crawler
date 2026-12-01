@@ -248,7 +248,16 @@ class StreamContext:
         except Exception:
             pass  # best-effort：流关闭失败不掩盖业务异常
         if self._handle is not None:
-            self._fetcher._release_pooled(self._handle, success=self._completed)
+            raw_status = getattr(self._raw, "status_code", None)
+            status = (
+                raw_status
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                else None
+            )
+            try:
+                self._fetcher._release_pooled(self._handle, success=self._completed, status=status)
+            except TypeError:
+                self._fetcher._release_pooled(self._handle, success=self._completed)
 
     async def aclose(self) -> None:
         """异步关闭流并归还池化会话（幂等；语义同 :meth:`close`）。"""
@@ -260,7 +269,18 @@ class StreamContext:
         except Exception:
             pass
         if self._handle is not None:
-            await self._fetcher._release_pooled_async(self._handle, success=self._completed)
+            raw_status = getattr(self._raw, "status_code", None)
+            status = (
+                raw_status
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                else None
+            )
+            try:
+                await self._fetcher._release_pooled_async(
+                    self._handle, success=self._completed, status=status
+                )
+            except TypeError:
+                await self._fetcher._release_pooled_async(self._handle, success=self._completed)
 
 
 def _proxy_rotated(fetcher: _FetcherCore, proxy: str | None) -> str | None:

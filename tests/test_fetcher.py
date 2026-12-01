@@ -2835,3 +2835,112 @@ def test_narrow_accept_encoding_matches_runtime_decoders() -> None:
     assert "gzip" in kept and "deflate" in kept
     assert ("br" in kept) == _importable("brotli")
     assert ("zstd" in kept) == _importable("zstandard")
+
+
+# ---------------------------------------------------------------------------
+# WC-3：Fetcher 向 SessionPool 透传真实 HTTP 状态码，403/429 自动淘汰轮换指纹
+# ---------------------------------------------------------------------------
+
+
+def test_fetcher_sync_and_async_evict_blocked_pooled_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fetcher 同步/异步（curl 与 httpx 路径）遇到 403/429 时必须透传 status 并淘汰会话。"""
+    import asyncio
+
+    from web_crawler.fetchers import fetcher as fetcher_mod
+    from web_crawler.fetchers import session as session_mod
+    from web_crawler.fetchers.session import SessionPool
+
+    monkeypatch.setattr(fetcher_mod, "HAS_CURL_CFFI", True)
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+
+    created_sync: list[tuple[str | None, Any]] = []
+    statuses_sync = iter([403, 200])
+
+    class _FakeSyncCurlSession:
+        def __init__(self, fp: str | None) -> None:
+            self.fp = fp
+            self.closed = False
+
+        def request(self, **_kw: object) -> Any:
+            return _make_fake_response(next(statuses_sync))
+
+        def close(self) -> None:
+            self.closed = True
+
+    def sync_factory(fp: str | None) -> _FakeSyncCurlSession:
+        s = _FakeSyncCurlSession(fp)
+        created_sync.append((fp, s))
+        return s
+
+    pool = SessionPool(
+        ["chrome131", "firefox135"],
+        max_failures=1,
+        blocked_status_codes=(403, 429),
+        session_factory=sync_factory,
+    )
+    f = Fetcher(session_pool=pool, retries=0)
+    f.allow_private_hosts = True
+    try:
+        r1 = f.get("https://example.com/a")
+        assert r1.status == 403
+        # 403 已被识别为 blocked：首个会话被关闭淘汰，不再重置 failures=0 放回栈顶
+        assert created_sync[0][1].closed is True
+        assert pool.stats()["evicted_blocked"] == 1
+
+        r2 = f.get("https://example.com/b")
+        assert r2.status == 200
+        assert len(created_sync) == 2
+        assert created_sync[0][0] == "chrome131"
+        assert created_sync[1][0] == "firefox135"
+        assert created_sync[1][1].closed is False
+    finally:
+        f.close()
+        pool.close()
+
+    # 异步 httpx 兜底路径同样透传 429 并淘汰
+    monkeypatch.setattr(fetcher_mod, "HAS_CURL_CFFI", False)
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", False)
+    statuses_async = iter([429, 200])
+    created_async: list[Any] = []
+
+    class _FakeAsyncHttpxClient:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def request(self, **_kw: object) -> Any:
+            return _make_fake_response(next(statuses_async))
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    def async_factory(_fp: str | None) -> _FakeAsyncHttpxClient:
+        c = _FakeAsyncHttpxClient()
+        created_async.append(c)
+        return c
+
+    async def run_async() -> None:
+        apool = SessionPool(
+            max_failures=1,
+            blocked_status_codes=(403, 429),
+            async_session_factory=async_factory,
+        )
+        with pytest.warns(RuntimeWarning):
+            af = AsyncFetcher(session_pool=apool, retries=0)
+        af.allow_private_hosts = True
+        try:
+            ar1 = await af.get("https://example.com/a")
+            assert ar1.status == 429
+            assert created_async[0].closed is True
+            assert apool.stats()["evicted_blocked"] == 1
+
+            ar2 = await af.get("https://example.com/b")
+            assert ar2.status == 200
+            assert len(created_async) == 2
+            assert created_async[1].closed is False
+        finally:
+            await af.aclose()
+            await apool.aclose()
+
+    asyncio.run(run_async())

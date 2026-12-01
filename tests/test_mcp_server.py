@@ -401,6 +401,10 @@ def test_get_tools_includes_all_handler_names() -> None:
         "pentest_recon",
         "capture_network_requests",
         "get_page_scripts",
+        "inspect_evidence",
+        "list_evidence",
+        "scrape_url",
+        "map_site",
     }
     assert expected <= names
 

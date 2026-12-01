@@ -46,6 +46,7 @@ from web_crawler.app.crawler_report import (
     write_video_manifests,
 )
 from web_crawler.exceptions import ConfigError
+from web_crawler.parser.markdown import PruningContentFilter, extract_markdown_result
 
 # 与 app.crawler 共用同一个 logger：UI 通过 attach_log_handler 挂到
 # "crawler" logger 的 handler 对所有模块日志生效，行为与拆分前一致。
@@ -101,6 +102,8 @@ def _extract_pages(ctx: _CrawlContext) -> None:
         getattr(args, "smart_extract", False)
         or getattr(args, "extract_text", False)
         or getattr(args, "extract_markdown", False)
+        or getattr(args, "fit_markdown", False)
+        or getattr(args, "markdown_citations", False)
         or getattr(args, "page_sample_callback", None)
         or ctx.rules is not None
     ) or _post_pause_check(args):
@@ -133,7 +136,9 @@ def _extract_page_contents(ctx: _CrawlContext, feed: TextIO | None) -> None:
     args = ctx.args
     structured = getattr(args, "smart_extract", False)
     readable = getattr(args, "extract_text", False)
-    markdown = getattr(args, "extract_markdown", False)
+    fit_markdown = getattr(args, "fit_markdown", False)
+    markdown_citations = getattr(args, "markdown_citations", False)
+    markdown = bool(getattr(args, "extract_markdown", False) or fit_markdown or markdown_citations)
     on_extraction = getattr(args, "extraction_callback", None)
     on_sample = getattr(args, "page_sample_callback", None)
     extracted_data: list[dict[str, object]] = []
@@ -193,7 +198,21 @@ def _extract_page_contents(ctx: _CrawlContext, feed: TextIO | None) -> None:
         markdown_text = ""
         if markdown:
             try:
-                content = extract_markdown(selector)
+                if fit_markdown or markdown_citations:
+                    md_result = extract_markdown_result(
+                        selector,
+                        base_url=page_url,
+                        content_filter=PruningContentFilter() if fit_markdown else None,
+                        citations=markdown_citations,
+                    )
+                    if markdown_citations:
+                        content = md_result.markdown_with_citations
+                        if md_result.references_markdown:
+                            content = f"{content}\n\n{md_result.references_markdown}"
+                    else:
+                        content = md_result.fit_markdown
+                else:
+                    content = extract_markdown(selector)
                 markdown_text = content
                 if content.strip():
                     path = ctx.page_artifact_path(page_url, "extracted_markdown")

@@ -1121,10 +1121,18 @@ class Spider:
         try:
             while True:
                 # 补并发槽位：max_requests 以"已完成 + in-flight"为下限计数，
-                # 保证精确不超发也不少发
+                # 保证精确不超发也不少发；启用 AutoThrottle AIMD 时同步受
+                # autothrottle.desired_concurrency 动态约束（默认 None 保持旧行为）
+                at = self.autothrottle
+                at_desired = at.desired_concurrency if at is not None else None
+                concurrency_limit = (
+                    min(self.max_concurrency, at_desired)
+                    if at_desired is not None
+                    else self.max_concurrency
+                )
                 while (
                     queue
-                    and len(pending) < self.max_concurrency
+                    and len(pending) < concurrency_limit
                     and not self._paused
                     and (
                         max_requests is None

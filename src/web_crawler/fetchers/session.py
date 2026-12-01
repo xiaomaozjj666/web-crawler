@@ -42,7 +42,7 @@ import asyncio
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,6 +88,7 @@ class SessionHandle:
             成功归还清零）。
         stale: 已被判定淘汰；归还时关闭、不再入池。
         ephemeral: 池满时应急新建的临时会话；归还即关闭、不占池缓存。
+        usage_count: 该会话已完成归还的请求次数（配合 ``max_usage_count`` 自动轮换）。
     """
 
     session: Any
@@ -96,6 +97,7 @@ class SessionHandle:
     failures: int = 0
     stale: bool = False
     ephemeral: bool = False
+    usage_count: int = 0
 
 
 def _close_session_quiet(session: Any) -> None:
@@ -170,6 +172,14 @@ class SessionPool:
         异步会话工厂（签名同上）。``None`` 用内置默认工厂。
     clock:
         单调时钟（默认 ``time.monotonic``）；可注入假时钟测试空闲回收。
+    blocked_status_codes:
+        触发风控计数累加的 HTTP 状态码集合（默认 ``(403, 429)``，对标 Crawlee
+        ``SessionPool``）。命中这些状态码时即使传输层返回了 HTTP 响应，也按一次
+        失败累计，累计达 ``max_failures`` 次即淘汰并关闭会话、轮换新指纹与 cookie。
+        传空集合 ``()`` 可关闭状态码感知。
+    max_usage_count:
+        单个会话最大使用次数（``None`` 表示不限）。达到上限时在归还路径平滑淘汰
+        并关闭会话，促使后续请求轮换全新 TLS 指纹与 cookie jar。
     """
 
     def __init__(
@@ -184,6 +194,8 @@ class SessionPool:
         session_factory: Callable[[str | None], Any] | None = None,
         async_session_factory: Callable[[str | None], Any] | None = None,
         clock: Callable[[], float] | None = None,
+        blocked_status_codes: Collection[int] = (403, 429),
+        max_usage_count: int | None = None,
     ) -> None:
         if strategy not in ("round_robin", "random"):
             raise ConfigError(f"unknown strategy: {strategy!r} (use 'round_robin' or 'random')")
@@ -195,6 +207,16 @@ class SessionPool:
             raise ConfigError("max_failures must be >= 1")
         if prewarm < 0 or prewarm > max_size:
             raise ConfigError("prewarm must be within [0, max_size]")
+        if max_usage_count is not None:
+            if isinstance(max_usage_count, bool) or not isinstance(max_usage_count, int):
+                raise ConfigError("max_usage_count must be an integer >= 1 or None")
+            if max_usage_count < 1:
+                raise ConfigError("max_usage_count must be >= 1")
+        blocked_codes: set[int] = set()
+        for code in blocked_status_codes:
+            if isinstance(code, bool) or not isinstance(code, int):
+                raise ConfigError(f"blocked_status_codes entries must be ints, got {code!r}")
+            blocked_codes.add(code)
         fps = DEFAULT_FINGERPRINTS if fingerprints is None else tuple(fingerprints)
         if not fps:
             raise ConfigError("fingerprints must be non-empty")
@@ -208,6 +230,8 @@ class SessionPool:
         self._now: Callable[[], float] = clock or time.monotonic
         self._session_factory = session_factory
         self._async_session_factory = async_session_factory
+        self._blocked_status_codes: frozenset[int] = frozenset(blocked_codes)
+        self._max_usage_count: int | None = max_usage_count
 
         # 同步侧（threading.Lock 保护；与 ProxyPool 同款锁模式）
         self._lock = threading.Lock()
@@ -225,6 +249,10 @@ class SessionPool:
         self._async_created = 0
         self._sync_evicted_failed = 0
         self._async_evicted_failed = 0
+        self._sync_evicted_blocked = 0
+        self._async_evicted_blocked = 0
+        self._sync_evicted_usage = 0
+        self._async_evicted_usage = 0
         self._sync_evicted_idle = 0
         self._async_evicted_idle = 0
         self._sync_discarded_overflow = 0
@@ -324,37 +352,52 @@ class SessionPool:
             _close_session_quiet(stale_handle.session)
         return handle
 
-    def release(self, handle: SessionHandle, *, success: bool = True) -> None:
-        """归还借出的同步会话；请求失败时传 ``success=False`` 累计健康计数。
+    def release(
+        self,
+        handle: SessionHandle,
+        *,
+        success: bool = True,
+        status: int | None = None,
+    ) -> None:
+        """归还借出的同步会话；支持风控状态码感知与最大使用次数轮换。
 
-        连续失败达到 ``max_failures`` 次（或已被 :meth:`mark_failed` 标记
-        stale）的会话直接关闭淘汰，下次 :meth:`acquire` 新建重建（指纹轮换
-        序继续推进）；临时会话（池满应急新建）用完即关。未知/已归还/异步
-        句柄宽容 no-op（对齐 ProxyPool 对未知代理的宽容语义）。
-
-        会话关闭在锁外执行：socket 关闭可能毫秒级阻塞，持锁关闭会放大高
-        并发借还下的锁竞争（对齐 :meth:`close` 的既有模式——锁内只更新
-        状态并收集待关句柄，锁外统一执行关闭）。
+        当 ``success=False`` 或 ``status`` 命中 ``blocked_status_codes``（默认
+        403/429）时累加 ``handle.failures``，累计达到 ``max_failures`` 次（或
+        已被 :meth:`mark_failed` / :meth:`retire` 标记 stale）即关闭淘汰；
+        达到 ``max_usage_count`` 时亦平滑淘汰并促使下次借出轮换新指纹与
+        cookie jar。未知/已归还/异步句柄宽容 no-op。
         """
         now = self._now()
+        is_blocked = status is not None and status in self._blocked_status_codes
         to_close: list[SessionHandle] = []
         with self._lock:
             if handle not in self._sync_active:
                 return
             self._sync_active.remove(handle)
-            if success:
-                handle.failures = 0
-            else:
+            handle.usage_count += 1
+            if not success or is_blocked:
                 handle.failures += 1
-            if handle.stale or handle.failures >= self._max_failures:
+            else:
+                handle.failures = 0
+            if is_blocked and handle.failures >= self._max_failures:
+                self._sync_evicted_blocked += 1
+                to_close.append(handle)
+            elif handle.stale or handle.failures >= self._max_failures:
                 self._sync_evicted_failed += 1
                 to_close.append(handle)
             elif handle.ephemeral:
                 self._sync_discarded_overflow += 1
                 to_close.append(handle)
+            elif self._max_usage_count is not None and handle.usage_count >= self._max_usage_count:
+                self._sync_evicted_usage += 1
+                to_close.append(handle)
             else:
                 handle.last_used = now
-                self._sync_idle.append(handle)
+                if handle.failures > 0:
+                    # 降级会话沉底，优先把顶部健康会话分配给下一次请求
+                    self._sync_idle.insert(0, handle)
+                else:
+                    self._sync_idle.append(handle)
         for closed in to_close:
             _close_session_quiet(closed.session)
 
@@ -430,25 +473,42 @@ class SessionPool:
         await self._drain_async_pending_close()
         return handle
 
-    async def release_async(self, handle: SessionHandle, *, success: bool = True) -> None:
+    async def release_async(
+        self,
+        handle: SessionHandle,
+        *,
+        success: bool = True,
+        status: int | None = None,
+    ) -> None:
         """归还借出的异步会话（语义同 :meth:`release`）。"""
+        is_blocked = status is not None and status in self._blocked_status_codes
         to_close: SessionHandle | None = None
         # —— 状态更新区段无 await：原子 ——
         if handle in self._async_active:
             self._async_active.remove(handle)
-            if success:
-                handle.failures = 0
-            else:
+            handle.usage_count += 1
+            if not success or is_blocked:
                 handle.failures += 1
-            if handle.stale or handle.failures >= self._max_failures:
+            else:
+                handle.failures = 0
+            if is_blocked and handle.failures >= self._max_failures:
+                to_close = handle
+                self._async_evicted_blocked += 1
+            elif handle.stale or handle.failures >= self._max_failures:
                 to_close = handle
                 self._async_evicted_failed += 1
             elif handle.ephemeral:
                 to_close = handle
                 self._async_discarded_overflow += 1
+            elif self._max_usage_count is not None and handle.usage_count >= self._max_usage_count:
+                to_close = handle
+                self._async_evicted_usage += 1
             else:
                 handle.last_used = self._now()
-                self._async_idle.append(handle)
+                if handle.failures > 0:
+                    self._async_idle.insert(0, handle)
+                else:
+                    self._async_idle.append(handle)
         if to_close is not None:
             await _aclose_session_quiet(to_close.session)
         await self._drain_async_pending_close()
@@ -499,6 +559,33 @@ class SessionPool:
                 handle.failures += 1
                 if handle.failures >= self._max_failures:
                     handle.stale = True
+
+    def retire(self, handle: SessionHandle) -> None:
+        """显式退役指定会话（对标 Crawlee ``Session.retire()``）。
+
+        - 借出中的会话（同步或异步）立即标记 ``stale=True``，在归还时关闭淘汰；
+        - 空闲中的同步会话立即移出空闲栈并在锁外关闭；
+        - 空闲中的异步会话立即移出空闲栈并排入待异步关闭队列；
+        - 未知或已出池的句柄宽容 no-op。
+        """
+        to_close: SessionHandle | None = None
+        with self._lock:
+            if handle in self._sync_active:
+                handle.stale = True
+            elif handle in self._sync_idle:
+                self._sync_idle.remove(handle)
+                handle.stale = True
+                self._sync_evicted_failed += 1
+                to_close = handle
+            if handle in self._async_active:
+                handle.stale = True
+            elif handle in self._async_idle:
+                self._async_idle.remove(handle)
+                handle.stale = True
+                self._async_evicted_failed += 1
+                self._async_pending_close.append(handle)
+        if to_close is not None:
+            _close_session_quiet(to_close.session)
 
     def mark_success(self, handle: SessionHandle) -> None:
         """清零会话的连续失败计数并解除 stale 标记（对齐 ``ProxyPool.mark_success``）。
@@ -562,6 +649,8 @@ class SessionPool:
                 fingerprints[handle.fingerprint] = fingerprints.get(handle.fingerprint, 0) + 1
             sync_created = self._sync_created
             sync_evicted_failed = self._sync_evicted_failed
+            sync_evicted_blocked = self._sync_evicted_blocked
+            sync_evicted_usage = self._sync_evicted_usage
             sync_evicted_idle = self._sync_evicted_idle
             sync_discarded = self._sync_discarded_overflow
             # 异步侧集合快照放在锁内：list() 对 set/list 是纯 C 层原子拷贝
@@ -575,6 +664,8 @@ class SessionPool:
             async_idle_handles = list(self._async_idle)
             async_created = self._async_created
             async_evicted_failed = self._async_evicted_failed
+            async_evicted_blocked = self._async_evicted_blocked
+            async_evicted_usage = self._async_evicted_usage
             async_evicted_idle = self._async_evicted_idle
             async_discarded = self._async_discarded_overflow
         # 锁外基于不可变快照做指纹统计与汇总（快照是普通 list，迭代安全）
@@ -586,6 +677,8 @@ class SessionPool:
         for stale_handle in expired:
             _close_session_quiet(stale_handle.session)
         evicted_failed = sync_evicted_failed + async_evicted_failed
+        evicted_blocked = sync_evicted_blocked + async_evicted_blocked
+        evicted_usage = sync_evicted_usage + async_evicted_usage
         evicted_idle = sync_evicted_idle + async_evicted_idle
         discarded = sync_discarded + async_discarded
         active = sync_active + len(async_active_handles)
@@ -600,8 +693,10 @@ class SessionPool:
             "sync_active": sync_active,
             "async_active": len(async_active_handles),
             "created": sync_created + async_created,
-            "evicted": evicted_failed + evicted_idle,
+            "evicted": evicted_failed + evicted_blocked + evicted_usage + evicted_idle,
             "evicted_failed": evicted_failed,
+            "evicted_blocked": evicted_blocked,
+            "evicted_usage": evicted_usage,
             "evicted_idle": evicted_idle,
             "discarded_overflow": discarded,
             "fingerprints": fingerprints,

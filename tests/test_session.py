@@ -21,6 +21,7 @@ import pytest
 
 from web_crawler._ssrf import _dns_verdict_cache
 from web_crawler.compat import HAS_CURL_CFFI
+from web_crawler.exceptions import ConfigError
 from web_crawler.fetchers import _pin as _pin_mod
 from web_crawler.fetchers import fetcher as fetcher_mod
 from web_crawler.fetchers import session as session_mod
@@ -533,6 +534,8 @@ def test_stats_structure() -> None:
         "created",
         "evicted",
         "evicted_failed",
+        "evicted_blocked",
+        "evicted_usage",
         "evicted_idle",
         "discarded_overflow",
         "fingerprints",
@@ -1001,3 +1004,162 @@ def test_concurrent_sync_borrow_return_thread_safety() -> None:
     assert stats["created"] == stats["idle"] + stats["evicted"] + stats["discarded_overflow"]
     assert len(factory.sessions) == stats["created"]
     pool.close()
+
+
+# ── WC-3：风控状态码感知、max_usage_count 轮换与显式 retire() ─────────────────
+
+
+def test_blocked_status_codes_evict_and_rotate_fingerprint_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 403/429 不再清零 failures；达 max_failures 即关闭淘汰并轮换指纹。"""
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+    factory = _RecordingFactory()
+    pool = SessionPool(
+        ["fp-a", "fp-b", "fp-c"],
+        max_failures=2,
+        blocked_status_codes=(403, 429),
+        session_factory=factory,
+    )
+    h1 = pool.acquire()
+    assert h1.fingerprint == "fp-a"
+    pool.release(h1, success=True, status=403)  # 第 1 次风控：累计 failures=1，未淘汰
+    assert h1.failures == 1
+    assert h1.session.closed is False
+
+    again = pool.acquire()
+    assert again is h1
+    pool.release(again, success=True, status=429)  # 第 2 次风控：达到 max_failures 淘汰
+    assert h1.session.closed is True
+    stats = pool.stats()
+    assert stats["evicted_blocked"] == 1
+    assert stats["evicted_failed"] == 0
+    assert stats["evicted"] == 1
+    assert stats["idle"] == 0
+
+    h2 = pool.acquire()
+    assert h2.fingerprint == "fp-b"
+    pool.release(h2, success=True, status=200)
+    assert h2.failures == 0
+    pool.close()
+
+
+def test_degraded_blocked_session_sinks_below_healthy_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单次 403 未达淘汰阈值时，降级会话沉到空闲栈底，下次优先复用健康会话。"""
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+    factory = _RecordingFactory()
+    pool = SessionPool(["fp-a", "fp-b"], max_failures=3, session_factory=factory)
+    h_a = pool.acquire()
+    h_b = pool.acquire()
+    pool.release(h_a, success=True, status=200)
+    pool.release(h_b, success=True, status=403)  # 降级沉底
+    picked = pool.acquire()
+    assert picked is h_a  # 优先复用顶部健康会话
+    pool.release(picked, success=True, status=200)
+    pool.close()
+
+
+def test_blocked_status_codes_async_and_max_usage_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """异步路径同样支持 blocked_status_codes 淘汰、max_usage_count 轮换与 retire()。"""
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+    factory = _RecordingFactory()
+
+    async def scenario() -> None:
+        pool = SessionPool(
+            ["fp-1", "fp-2", "fp-3", "fp-4"],
+            max_failures=1,
+            max_usage_count=2,
+            async_session_factory=factory,
+        )
+        # 1) 429 立即淘汰并计入 evicted_blocked
+        h1 = await pool.acquire_async()
+        assert h1.fingerprint == "fp-1"
+        await pool.release_async(h1, success=True, status=429)
+        assert h1.session.closed is True
+        assert pool.stats()["evicted_blocked"] == 1
+
+        # 2) max_usage_count=2：用满 2 次后淘汰并轮换指纹，计入 evicted_usage
+        h2 = await pool.acquire_async()
+        assert h2.fingerprint == "fp-2"
+        await pool.release_async(h2, success=True, status=200)
+        assert h2.usage_count == 1
+        assert h2.session.closed is False
+
+        h2_again = await pool.acquire_async()
+        assert h2_again is h2
+        await pool.release_async(h2_again, success=True, status=200)
+        assert h2.usage_count == 2
+        assert h2.session.closed is True
+        assert pool.stats()["evicted_usage"] == 1
+
+        # 3) 下次借出轮换到 fp-3，且支持 retire()（活跃 & 空闲）
+        h3 = await pool.acquire_async()
+        assert h3.fingerprint == "fp-3"
+        pool.retire(h3)  # 活跃态 retire -> release_async 时关闭
+        assert h3.stale is True
+        await pool.release_async(h3, success=True, status=200)
+        assert h3.session.closed is True
+
+        h4 = await pool.acquire_async()
+        assert h4.fingerprint == "fp-4"
+        await pool.release_async(h4, success=True, status=200)
+        pool.retire(h4)  # 空闲态 retire -> 移出 idle 并排入待关队列
+        assert pool.stats()["idle"] == 0
+        await pool.aclose()
+        assert h4.session.closed is True
+
+    asyncio.run(scenario())
+
+
+def test_sync_max_usage_count_and_retire_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同步侧 max_usage_count、retire()（活跃/空闲/未知）与非法参数校验。"""
+    monkeypatch.setattr(session_mod, "HAS_CURL_CFFI", True)
+    factory = _RecordingFactory()
+    pool = SessionPool(
+        ["fp-a", "fp-b", "fp-c"],
+        max_usage_count=2,
+        blocked_status_codes=(),  # 空集合关闭风控状态码淘汰
+        session_factory=factory,
+    )
+    h1 = pool.acquire()
+    pool.release(h1, success=True, status=403)  # 空集合 -> 403 当成功处理
+    assert h1.failures == 0
+    assert h1.usage_count == 1
+    assert h1.session.closed is False
+
+    h1_b = pool.acquire()
+    assert h1_b is h1
+    pool.release(h1_b, success=True, status=200)  # 满 2 次淘汰
+    assert h1.session.closed is True
+    assert pool.stats()["evicted_usage"] == 1
+
+    # 活跃态 retire + 空闲态 retire + 未知句柄 no-op
+    h2 = pool.acquire()
+    assert h2.fingerprint == "fp-b"
+    pool.retire(h2)
+    pool.release(h2, success=True, status=200)
+    assert h2.session.closed is True
+
+    h3 = pool.acquire()
+    pool.release(h3, success=True, status=200)
+    pool.retire(h3)  # 空闲态立即关闭
+    assert h3.session.closed is True
+    assert pool.stats()["idle"] == 0
+
+    pool.retire(SessionHandle(session=object(), fingerprint=None, last_used=0.0))
+    pool.close()
+
+    with pytest.raises(ConfigError):
+        SessionPool(max_usage_count=0)
+    with pytest.raises(ConfigError):
+        SessionPool(max_usage_count=True)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError):
+        SessionPool(blocked_status_codes=(True,))  # type: ignore[arg-type]
+    with pytest.raises(ConfigError):
+        SessionPool(blocked_status_codes=("403",))  # type: ignore[arg-type]

@@ -42,7 +42,9 @@ AutoThrottle 实例）时同样安全。``stats()`` 在锁内只做快照拷贝�
 
 from __future__ import annotations
 
+import math
 import threading
+from collections import deque
 from dataclasses import dataclass
 
 from ..exceptions import ConfigError
@@ -100,6 +102,17 @@ class AutoThrottle:
         域账本 LRU 上限（>= 1），默认 65536：超出时淘汰最久未反馈的域，
         被淘汰域重新出现时等价于冷启动（EMA 从首样本起步、惩罚归 1）。
         防止长时开放爬取海量唯一域名时 ``_domains`` 无上限增长。
+    min_concurrency:
+        AIMD 自适应并发下限（>= 1，默认 1）；仅在 ``max_concurrency`` 非空时生效。
+    max_concurrency:
+        AIMD 自适应并发上限（默认 ``None`` 关闭，完全保持旧版仅调延迟的行为）。
+        启用后按滑动窗口错误率（``error_rate_threshold``）与连续失败次数做乘性
+        减半，在持续健康响应后做加性 ``+1`` 恢复，经 :attr:`desired_concurrency`
+        暴露给 :meth:`Spider.stream`。
+    error_rate_threshold:
+        触发 AIMD 减半的滑动窗口错误率阈值 ``(0, 1]``，默认 ``0.2``。
+    window_size:
+        AIMD 滑动窗口长度（>= 1，默认 ``20``）。
 
     并发边界：全部状态由单把 ``threading.Lock`` 保护，临界区为纯内存
     纳秒级操作（字典读写 + 浮点运算，无 IO、无 ``await``），且调用频率
@@ -126,6 +139,10 @@ class AutoThrottle:
         penalty_factor: float = 1.5,
         max_penalty: float = 10.0,
         max_domains: int = 65536,
+        min_concurrency: int = 1,
+        max_concurrency: int | None = None,
+        error_rate_threshold: float = 0.2,
+        window_size: int = 20,
     ) -> None:
         if not 0.0 < alpha <= 1.0:
             raise ConfigError(f"alpha must be in (0, 1], got {alpha!r}")
@@ -141,6 +158,23 @@ class AutoThrottle:
             raise ConfigError(f"max_penalty must be >= 1.0, got {max_penalty!r}")
         if max_domains < 1:
             raise ConfigError(f"max_domains must be >= 1, got {max_domains!r}")
+        if isinstance(min_concurrency, bool) or min_concurrency < 1:
+            raise ConfigError(f"min_concurrency must be >= 1, got {min_concurrency!r}")
+        if max_concurrency is not None:
+            if isinstance(max_concurrency, bool) or max_concurrency < min_concurrency:
+                raise ConfigError(
+                    f"max_concurrency ({max_concurrency!r}) must be >= min_concurrency ({min_concurrency!r})"
+                )
+        if (
+            isinstance(error_rate_threshold, bool)
+            or not math.isfinite(error_rate_threshold)
+            or not 0.0 < error_rate_threshold <= 1.0
+        ):
+            raise ConfigError(
+                f"error_rate_threshold must be in (0, 1], got {error_rate_threshold!r}"
+            )
+        if isinstance(window_size, bool) or window_size < 1:
+            raise ConfigError(f"window_size must be >= 1, got {window_size!r}")
 
         self.alpha = alpha
         self.target_concurrency = target_concurrency
@@ -150,6 +184,17 @@ class AutoThrottle:
         self.penalty_factor = penalty_factor
         self.max_penalty = max_penalty
         self.max_domains = max_domains
+        self.min_concurrency = min_concurrency
+        self.max_concurrency = max_concurrency
+        self.error_rate_threshold = error_rate_threshold
+        self.window_size = window_size
+        self._desired_concurrency: int | None = max_concurrency
+        self._window: deque[bool] | None = (
+            deque(maxlen=window_size) if max_concurrency is not None else None
+        )
+        self._window_failures = 0
+        self._global_consecutive_failures = 0
+        self._healthy_streak = 0
         self._domains: dict[str, _DomainState] = {}
         # dict 保序（Python 3.7+）：尾部恒为最近 note_response 的域，超限
         # 时 pop 首部即淘汰"最久未反馈"的域（读路径不触碰顺序，见模块
@@ -211,8 +256,66 @@ class AutoThrottle:
                 state.consecutive_failures += 1
                 # 失败：惩罚逐次放大，max_penalty 封顶
                 state.penalty = min(self.max_penalty, state.penalty * factor)
+            if (
+                self._window is not None
+                and self._desired_concurrency is not None
+                and self.max_concurrency is not None
+            ):
+                self._update_aimd_locked(
+                    self._window,
+                    self._desired_concurrency,
+                    self.max_concurrency,
+                    success,
+                )
+
+    def _update_aimd_locked(
+        self,
+        window: deque[bool],
+        desired: int,
+        max_conc: int,
+        success: bool,
+    ) -> None:
+        """在锁内更新滑动错误率窗口与 AIMD 目标并发（仅启用 ``max_concurrency`` 时调用）。"""
+        if len(window) == self.window_size and not window[0]:
+            self._window_failures -= 1
+        window.append(success)
+        if not success:
+            self._window_failures += 1
+            self._global_consecutive_failures += 1
+            self._healthy_streak = 0
+            win_len = len(window)
+            error_rate = self._window_failures / win_len
+            min_samples = min(5, self.window_size)
+            if self._global_consecutive_failures >= 2 or (
+                win_len >= min_samples and error_rate >= self.error_rate_threshold
+            ):
+                self._desired_concurrency = max(self.min_concurrency, desired // 2)
+        else:
+            self._global_consecutive_failures = 0
+            self._healthy_streak += 1
+            if desired < max_conc:
+                error_rate = self._window_failures / len(window)
+                if error_rate < self.error_rate_threshold and self._healthy_streak >= max(
+                    1, desired
+                ):
+                    self._desired_concurrency = min(max_conc, desired + 1)
+                    self._healthy_streak = 0
 
     # -- 查询 ---------------------------------------------------------------
+    @property
+    def desired_concurrency(self) -> int | None:
+        """返回 AIMD 建议的并发上限；未启用（``max_concurrency is None``）时为 ``None``。"""
+        with self._lock:
+            return self._desired_concurrency
+
+    @property
+    def error_rate(self) -> float:
+        """返回当前滑动窗口错误率（未启用或尚无样本时返回 ``0.0``）。"""
+        with self._lock:
+            if not self._window:
+                return 0.0
+            return self._window_failures / len(self._window)
+
     def get_delay(self, domain: str) -> float:
         """返回该域相邻请求的最小间隔（秒）。
 

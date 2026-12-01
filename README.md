@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/lxml-adaptive%20selector-8CA1B6" alt="lxml 自适应选择器" />
   <img src="https://img.shields.io/badge/TLS-impersonation-0F6B9E" alt="TLS 指纹隐身" />
   <img src="https://github.com/xiaomaozjj666/web-crawler/actions/workflows/ci.yml/badge.svg" alt="CI" />
-  <img src="https://img.shields.io/badge/tests-4552%20cases-brightgreen" alt="4552 项自动化测试" />
+  <img src="https://img.shields.io/badge/tests-4598%20cases-brightgreen" alt="4598 项自动化测试" />
   <a href="https://codecov.io/gh/xiaomaozjj666/web-crawler"><img src="https://codecov.io/gh/xiaomaozjj666/web-crawler/branch/master/graph/badge.svg" alt="Codecov 实时覆盖率" /></a>
   <a href="https://xiaomaozjj666.github.io/web-crawler/"><img src="https://img.shields.io/badge/docs-online-brightgreen" alt="文档站" /></a>
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -69,7 +69,7 @@ flowchart TB
 
 正文提取保留块级结构（段落/标题/列表项各占一行），并剥离 script/style/nav/footer 等页面骨架与连续重复行——直接可作为 LLM 或人工阅读的分析输入，不再是被压成一整行、混着导航噪音的字符串。可见文本几乎为空的 SSR 页面会自动回退到内嵌 JSON 状态块（`<script type="application/json">` 与 `window.__INITIAL_STATE__ = {...}` 两类形态，覆盖 Next.js / Nuxt / React Router / 字节系 `__MODERN_SERVER_DATA__`），2026-11 实测 docs.trae.ai/solo 与 /solo/skills 从 0 字恢复到 1.8–2.5 万字符。
 
-**结构化 Markdown 输出（对标 firecrawl「网页 → Markdown」）**：`--extract-markdown` 把正文渲染成保留语义标记的 Markdown 并按主机/路径存到 `extracted_markdown/*.md`——标题层级（`#`~`######`）、有序/无序列表（含嵌套缩进）、链接（`[文字](href)`）、强调（`**`/`*`）、行内代码、`<pre>` 代码围栏、表格（MD 表格带分隔行）、引用块（`>`），中文行内拼接沿用纯文本渲染的空格规则（不污染中文、英文相邻片段补空格）；与 `--extract-text` 相互独立，可同时开启。
+**结构化 Markdown 输出与智能剪枝（对标 Firecrawl + Crawl4AI）**：`--extract-markdown` 把正文渲染成保留语义标记的 Markdown 并按主机/路径存到 `extracted_markdown/*.md`——标题层级（`#`~`######`）、有序/无序列表（含嵌套缩进）、链接（`[文字](href)`）、强调（`**`/`*`）、行内代码、`<pre>` 代码围栏、表格（MD 表格带分隔行）、引用块（`>`），中文行内拼接沿用纯文本渲染的空格规则（不污染中文、英文相邻片段补空格）；与 `--extract-text` 相互独立，可同时开启。额外支持 `--fit-markdown`（`PruningContentFilter` 确定性 DOM 密度与链接密度剪枝）与 `--markdown-citations`（去重尾注链接 `[label][N]` + `[N]: url`），库层通过 `PruningContentFilter` / `BM25ContentFilter`（CJK+EN 分词）/ `extract_markdown_result` / `Response.to_markdown(...)` 直接复用。
 
 ### 从页面样本到批量提取
 
@@ -115,8 +115,8 @@ python main.py https://example.com/ --output items.jsonl
 - **JS 渲染** — `DynamicFetcher` 驱动 Playwright/Chromium 渲染动态页面，支持按资源类型屏蔽、按选择器等待。
 - **反爬处理** — `StealthyFetcher` 注入指纹补丁 JS、人类化鼠标/滚动轨迹，并对 Cloudflare 挑战做尽力而为的处理。
 - **代理轮换** — `ProxyPool` 支持轮询/随机策略与按代理失败次数冷却。
-- **会话池** — `SessionPool` 池化 `curl_cffi` 会话并让 TLS 指纹随会话轮换（round_robin / random），带 LIFO 复用、池上限与临时超额、空闲回收、连续失败淘汰与预热；`Fetcher(session_pool=...)` 一行接入，DNS 钉扎在池化会话上同样生效。
-- **Spider 框架** — `Spider` / `Request` 提供回调分发、优先级调度、域名过滤、指纹去重（method+url+body，`DupeFilter` 可插拔）、失败重试（指数退避 + jitter 抖动，`retry_http_status` 响应级业务重试与 `fetcher.retries` 传输层重试两层独立）、可选 `robots.txt` 遵守（含 `Crawl-delay` 遵守与三源延迟取最保守者）、`per_domain_concurrency` 域级并发槽位与基于 JSON 的暂停/续跑；`CacheMiddleware` 提供 GET 响应磁盘缓存（TTL、离线回放、可调存储目录），`AutoThrottle` 基于 EMA 响应延迟做自适应限速（对齐 Scrapy 语义），运行统计可经 `stats_output` 导出 JSON / JSONL（多次运行聚合分析），`feed_output` 一行把抓取结果落盘（JSON 快照 / JSONL 追加 / CSV），`ValidationPipeline` 做 item 结构校验（pydantic 或零依赖 dict schema）；`LinkExtractor`（allow/deny 正则、域白/黑名单、去重保序、URL 规范化）+ `CrawlSpider`（`rules` 规则引擎递归跟随遍历）+ `SitemapSpider`（sitemapindex 递归 + robots `Sitemap:` 行自动发现），对标 Scrapy 同名概念。
+- **会话池** — `SessionPool` 池化 `curl_cffi` 会话并让 TLS 指纹随会话轮换（round_robin / random），带 LIFO 复用、池上限与临时超额、空闲回收、风控状态码感知淘汰（`blocked_status_codes=(403, 429)` + `evicted_blocked`）、按次数平滑轮换（`max_usage_count` + `evicted_usage`）、显式 `retire()` 与预热；`Fetcher(session_pool=...)` 一行接入并自动透传真实 HTTP 状态码，DNS 钉扎在池化会话上同样生效。
+- **Spider 框架** — `Spider` / `Request` 提供回调分发、优先级调度、域名过滤、指纹去重（method+url+body，`DupeFilter` 可插拔）、失败重试（指数退避 + jitter 抖动，`retry_http_status` 响应级业务重试与 `fetcher.retries` 传输层重试两层独立）、可选 `robots.txt` 遵守（含 `Crawl-delay` 遵守与三源延迟取最保守者）、`per_domain_concurrency` 域级并发槽位与基于 JSON 的暂停/续跑；`CacheMiddleware` 提供 GET 响应磁盘缓存（TTL、离线回放、可调存储目录），`AutoThrottle` 基于 EMA 响应延迟做自适应限速（对齐 Scrapy 语义），并支持 opt-in AIMD 动态并发调节（`max_concurrency` / `desired_concurrency`，429/503 突发乘性减半、健康期加性 `+1` 恢复，默认 `None` 保持兼容），运行统计可经 `stats_output` 导出 JSON / JSONL（多次运行聚合分析），`feed_output` 一行把抓取结果落盘（JSON 快照 / JSONL 追加 / CSV），`ValidationPipeline` 做 item 结构校验（pydantic 或零依赖 dict schema）；`LinkExtractor`（allow/deny 正则、域白/黑名单、去重保序、URL 规范化）+ `CrawlSpider`（`rules` 规则引擎递归跟随遍历）+ `SitemapSpider`（sitemapindex 递归 + robots `Sitemap:` 行自动发现），对标 Scrapy 同名概念。
 - **统一异常体系** — 以 `WebCrawlerError` 为根的异常族（`UnsafeTargetError` / `FetchError` / `ParseError` / `ConfigError` / `InvalidStateError` / `AIProviderError`）：`except WebCrawlerError` 一次捕获库自身的错误，与环境错误精确区分；每个子类同时继承 `ValueError` / `RuntimeError`，既有捕获代码零破坏。
 - **统一 `Response`** — 所有 fetcher 返回同一 `Response` 对象，内置 `.css()` / `.xpath()` / `.json()` / `urljoin()` 辅助方法。
 - **AI 辅助抓取** — `AIExtractor` 把自然语言字段描述转换为校验过的 CSS 选择器（含自愈能力）；`AIScrapeAgent` 编排抓取与抽取，遵守 `robots.txt`，对 429/503 退避（遵循 `Retry-After`），遇到卡死会返回"转人工处理"。
@@ -487,12 +487,13 @@ PYTHONPATH=src python -m web_crawler.app.ui --open
 > 运行产物（`crawler_data.db`、`.research/` 等）的保留与清理策略见
 > [本地运行产物与数据保留](docs/guides/maintenance.md)。
 
-### 一次抓取 API：`/v1/scrape`
+### 一次抓取与站点拓扑 API：`/v1/scrape` 与 `/v1/map`
 
-启动 `crawler-ui` 后，控制面额外提供对标 Firecrawl `/v1/scrape` 的同步接口：
-**一次调用返回单个 URL 的全部产物**，不落盘、不下载子资源。它复用采集器
-同一套抓取（`fetch`：SSRF/协议/大小限制、重试退避）与提取（正文 Markdown、
-`<a href>` 链接、标题/描述/语言）实现，默认不新增任何内网访问能力。
+启动 `crawler-ui` 后，控制面额外提供对标 Firecrawl 的同步接口：
+- **`GET/POST /v1/scrape`**：**一次调用返回单个 URL 的全部产物**，不落盘、不下载子资源；可选开启 `fit=true`（DOM 密度剪枝）、`query="..."`（BM25 查询过滤）、`citations=true`（去重尾注引用 `[label][N]` + `[N]: url`）与 `threshold=0.48`，返回 `fit_markdown` / `markdown_with_citations` / `references_markdown`。
+- **`GET/POST /v1/map`**：**站点拓扑快速发现**，零落盘汇总 `robots.txt` `Sitemap:`、递归/gzip 站点地图与种子页链接，支持 `search` 路径/slug 相关性排序、`include_subdomains`、`ignore_sitemap` 与 `limit`（1..5000），返回 `{url, links, total, sources: {sitemap, page}, truncated}`。
+
+两者均复用采集器同一套 SSRF/DNS 钉扎与 Host/CSRF 门禁；MCP 服务（`web-crawler-mcp`）同时暴露 `scrape_url` 与 `map_site` 工具。
 
 ```bash
 # GET：查询串传 URL

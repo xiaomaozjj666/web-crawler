@@ -127,6 +127,7 @@ from ._ssrf_gate import (  # noqa: F401
 from ._tools_evidence import EvidenceToolsMixin
 from ._tools_pentest import PentestToolsMixin, _parse_pentest_target  # noqa: F401
 from ._tools_reverse import ReverseToolsMixin
+from ._tools_scrape import ScrapeToolsMixin
 from ._transport import (
     StdioTransportMixin,
 )
@@ -135,7 +136,11 @@ from ._transport import (
 
 
 class ReverseMCPServer(
-    ReverseToolsMixin, PentestToolsMixin, EvidenceToolsMixin, StdioTransportMixin
+    ReverseToolsMixin,
+    PentestToolsMixin,
+    ScrapeToolsMixin,
+    EvidenceToolsMixin,
+    StdioTransportMixin,
 ):
     """通过 MCP 协议暴露 JS 逆向 Agent 能力的服务器。"""
 
@@ -554,6 +559,8 @@ class ReverseMCPServer(
             "get_page_scripts": self._tool_get_page_scripts,
             "inspect_evidence": self._tool_inspect_evidence,
             "list_evidence": self._tool_list_evidence,
+            "scrape_url": self._tool_scrape_url,
+            "map_site": self._tool_map_site,
         }
         handler = handlers.get(name)
         if handler is None:

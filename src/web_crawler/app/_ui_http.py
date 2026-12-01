@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from web_crawler.app import db as database
 
 from . import _ui_post_captcha, _ui_post_crawl, _ui_post_reverse
+from ._map import DEFAULT_MAP_LIMIT, map_site
 from ._scrape import ScrapeError, scrape_page
 from ._ui_helpers import (
     DEFAULT_BLOCK_KEYWORDS,
@@ -329,17 +330,13 @@ class Handler(BaseHTTPRequestHandler):
         """在系统文件管理器中打开目录。"""
         _open_folder(str(out_dir))
 
-    # ── /v1/scrape（一次调用返回全部产物，对标 Firecrawl）──────────────
+    # ── /v1/scrape & /v1/map（对标 Firecrawl）─────────────────────────
 
-    def _read_scrape_request(self) -> tuple[str, bool]:
-        """解析 ``POST /v1/scrape``：JSON 请求体（首选）或表单编码。
-
-        JSON 形如 ``{"url": "...", "include_html": false}``；表单为
-        ``url=...&include_html=1``。两者都缺省时回落到查询串，兼容
-        ``POST /v1/scrape?url=...`` 的脚本写法。
-        """
+    def _read_v1_params(self) -> dict[str, object]:
+        """解析 ``POST /v1/scrape`` 或 ``POST /v1/map`` 的 JSON / 表单 / 查询参数。"""
         query = parse_qs(urlparse(self.path).query)
         media_type = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        params: dict[str, object] = {key: vals[0] for key, vals in query.items() if vals}
         if media_type == "application/json":
             try:
                 declared_length = int(self.headers.get("content-length", "0") or "0")
@@ -355,23 +352,102 @@ class Handler(BaseHTTPRequestHandler):
                 body = {}
             if not isinstance(body, dict):
                 raise ScrapeError(400, "invalid_body", "请求体必须是 JSON 对象")
-            url: object = body.get("url", query.get("url", [""])[0])
-            include: object = body.get("include_html", query.get("include_html", [""])[0])
+            params.update(body)
         else:
             try:
                 form = self.read_form(keep_blank_values=True, max_bytes=_SCRAPE_MAX_BODY_BYTES)
             except ValueError as exc:
                 raise ScrapeError(400, "invalid_body", str(exc)) from exc
-            url = form.get("url", query.get("url", [""]))[0]
-            include = form.get("include_html", query.get("include_html", [""]))[0]
+            for key, vals in form.items():
+                if vals:
+                    params[key] = vals[0]
+        return params
+
+    def _read_scrape_request(self) -> dict[str, object]:
+        """解析 ``POST /v1/scrape`` 参数字典并校验 url/query 类型。"""
+        params = self._read_v1_params()
+        url = params.get("url", "")
         if not isinstance(url, str):
             raise ScrapeError(400, "invalid_url", "url 必须是字符串")
-        return url, _truthy_flag(include)
+        raw_query = params.get("query", "")
+        if raw_query is None:
+            raw_query = ""
+        if not isinstance(raw_query, str):
+            raise ScrapeError(400, "invalid_query", "query 必须是字符串")
+        return {
+            "url": url,
+            "include_html": _truthy_flag(params.get("include_html", "")),
+            "fit": _truthy_flag(params.get("fit", "")),
+            "query": raw_query,
+            "citations": _truthy_flag(params.get("citations", "")),
+            "threshold": params.get("threshold"),
+        }
 
-    def _run_scrape(self, url: str, include_html: bool) -> None:
+    def _run_scrape(
+        self,
+        url: str,
+        include_html: bool,
+        *,
+        fit: bool = False,
+        query: str = "",
+        citations: bool = False,
+        threshold: object = None,
+    ) -> None:
         """执行一次抓取并输出 JSON；结构化错误映射为对应状态码。"""
         try:
-            payload = scrape_page(url, include_html=include_html)
+            payload = scrape_page(
+                url,
+                include_html=include_html,
+                fit=fit,
+                query=query,
+                citations=citations,
+                threshold=threshold,  # type: ignore[arg-type]
+            )
+        except ScrapeError as exc:
+            self._scrape_error(exc, url)
+            return
+        self.respond_json(payload)
+
+    def _read_map_request(self) -> dict[str, object]:
+        """解析 ``POST /v1/map`` 参数字典并校验基础类型。"""
+        params = self._read_v1_params()
+        url = params.get("url", "")
+        if not isinstance(url, str):
+            raise ScrapeError(400, "invalid_url", "url 必须是字符串")
+        raw_search = params.get("search", "")
+        if raw_search is None:
+            raw_search = ""
+        if not isinstance(raw_search, str):
+            raise ScrapeError(400, "invalid_search", "search 必须是字符串")
+        raw_limit = params.get("limit", DEFAULT_MAP_LIMIT)
+        if raw_limit is None or raw_limit == "":
+            raw_limit = DEFAULT_MAP_LIMIT
+        return {
+            "url": url,
+            "search": raw_search,
+            "include_subdomains": _truthy_flag(params.get("include_subdomains", "")),
+            "ignore_sitemap": _truthy_flag(params.get("ignore_sitemap", "")),
+            "limit": raw_limit,
+        }
+
+    def _run_map(
+        self,
+        url: str,
+        *,
+        search: str = "",
+        include_subdomains: bool = False,
+        ignore_sitemap: bool = False,
+        limit: object = DEFAULT_MAP_LIMIT,
+    ) -> None:
+        """执行站点拓扑发现并输出 JSON；结构化错误映射为对应状态码。"""
+        try:
+            payload = map_site(
+                url,
+                search=search,
+                include_subdomains=include_subdomains,
+                ignore_sitemap=ignore_sitemap,
+                limit=limit,  # type: ignore[arg-type]
+            )
         except ScrapeError as exc:
             self._scrape_error(exc, url)
             return
@@ -406,6 +482,24 @@ class Handler(BaseHTTPRequestHandler):
             self._run_scrape(
                 query.get("url", [""])[0],
                 _truthy_flag(query.get("include_html", [""])[0]),
+                fit=_truthy_flag(query.get("fit", [""])[0]),
+                query=query.get("query", [""])[0],
+                citations=_truthy_flag(query.get("citations", [""])[0]),
+                threshold=query.get("threshold", [None])[0],
+            )
+            return
+        if path == "/v1/map":
+            if not self._is_same_origin_request():
+                self.respond_json({"ok": False, "error": "跨站请求被拒绝"}, status=403)
+                return
+            query = parse_qs(urlparse(self.path).query)
+            raw_limit = query.get("limit", [""])[0]
+            self._run_map(
+                query.get("url", [""])[0],
+                search=query.get("search", [""])[0],
+                include_subdomains=_truthy_flag(query.get("include_subdomains", [""])[0]),
+                ignore_sitemap=_truthy_flag(query.get("ignore_sitemap", [""])[0]),
+                limit=raw_limit if raw_limit != "" else DEFAULT_MAP_LIMIT,
             )
             return
         if path in {"/", "/index.html"}:

@@ -13,10 +13,13 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "Adaptor": ("web_crawler.parser.selector", "Adaptor"),
     "Adaptors": ("web_crawler.parser.selector", "Adaptors"),
     "Attrs": ("web_crawler._types", "Attrs"),
+    "BM25ContentFilter": ("web_crawler.parser.markdown", "BM25ContentFilter"),
     "CoverageReport": ("web_crawler.parser.rules", "CoverageReport"),
     "ExtractionRules": ("web_crawler.parser.rules", "ExtractionRules"),
     "Link": ("web_crawler.parser.links", "Link"),
     "LinkExtractor": ("web_crawler.parser.links", "LinkExtractor"),
+    "MarkdownResult": ("web_crawler.parser.markdown", "MarkdownResult"),
+    "PruningContentFilter": ("web_crawler.parser.markdown", "PruningContentFilter"),
     "ResultList": ("web_crawler._types", "ResultList"),
     "RuleCoverage": ("web_crawler.parser.rules", "RuleCoverage"),
     "Selector": ("web_crawler.parser.selector", "Selector"),
@@ -25,6 +28,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "TextHandlers": ("web_crawler._types", "TextHandlers"),
     "best_match": ("web_crawler.parser.adaptive", "best_match"),
     "compute_fingerprint": ("web_crawler.parser.adaptive", "compute_fingerprint"),
+    "convert_links_to_citations": ("web_crawler.parser.markdown", "convert_links_to_citations"),
+    "extract_markdown": ("web_crawler.parser.markdown", "extract_markdown"),
+    "extract_markdown_result": ("web_crawler.parser.markdown", "extract_markdown_result"),
     "similarity_score": ("web_crawler.parser.adaptive", "similarity_score"),
 }
 
@@ -33,10 +39,13 @@ __all__ = [
     "Adaptor",
     "Adaptors",
     "Attrs",
+    "BM25ContentFilter",
     "CoverageReport",
     "ExtractionRules",
     "Link",
     "LinkExtractor",
+    "MarkdownResult",
+    "PruningContentFilter",
     "ResultList",
     "RuleCoverage",
     "Selector",
@@ -45,6 +54,9 @@ __all__ = [
     "TextHandlers",
     "best_match",
     "compute_fingerprint",
+    "convert_links_to_citations",
+    "extract_markdown",
+    "extract_markdown_result",
     "similarity_score",
 ]
 
@@ -68,5 +80,13 @@ if TYPE_CHECKING:
     from .._types import Attrs, ResultList, Selectors, TextHandler, TextHandlers
     from .adaptive import AdaptiveStorage, best_match, compute_fingerprint, similarity_score
     from .links import Link, LinkExtractor
+    from .markdown import (
+        BM25ContentFilter,
+        MarkdownResult,
+        PruningContentFilter,
+        convert_links_to_citations,
+        extract_markdown,
+        extract_markdown_result,
+    )
     from .rules import CoverageReport, ExtractionRules, RuleCoverage
     from .selector import Adaptor, Adaptors, Selector

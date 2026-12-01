@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from web_crawler import ConfigError, Request, Response, Spider, SpiderError
+from web_crawler import AutoThrottle, ConfigError, Request, Response, Spider, SpiderError
 from web_crawler.spider import DownloaderMiddleware, DropItem, IgnoreRequest, ItemPipeline
 
 
@@ -2143,3 +2143,72 @@ def test_spider_stream_consumer_break_cancels_inflight_workers() -> None:
 
     item = asyncio.run(consume_first())
     assert item == {"x": 1}
+
+
+# ===========================================================================
+# WC-3：Spider.stream() 接入 AutoThrottle AIMD 动态并发
+# ===========================================================================
+
+
+def test_spider_stream_aimd_steps_down_on_429_burst_and_recovers() -> None:
+    """429 风暴期间 AIMD 动态收紧并发，恢复健康后加性回升；默认模式不受影响。"""
+    urls = [f"https://aimd.example/p/{i}" for i in range(18)]
+
+    class _BurstFetcher:
+        def __init__(self) -> None:
+            self.inflight = 0
+            self.observed_concurrency: list[tuple[int, int]] = []
+
+        async def async_get(self, url: str, **kwargs: Any) -> Response:
+            idx = int(url.rsplit("/", 1)[-1])
+            self.inflight += 1
+            self.observed_concurrency.append((idx, self.inflight))
+            try:
+                await asyncio.sleep(0.015)
+                # 前 4 个请求模拟 429 突发限流，后续全部健康 200
+                status = 429 if idx < 4 else 200
+                return Response(url, status, b"ok")
+            finally:
+                self.inflight -= 1
+
+    class AimdSpider(Spider):
+        start_urls = urls
+        max_concurrency = 4
+        retry_http_status: frozenset[int] = frozenset()  # 不做状态重试，直接反馈给 AutoThrottle
+
+        def parse(self, response: Response) -> Any:
+            yield {"url": response.url, "status": response.status}
+
+    at = AutoThrottle(
+        min_concurrency=1,
+        max_concurrency=4,
+        error_rate_threshold=0.25,
+        window_size=6,
+    )
+    fetcher = _BurstFetcher()
+    spider = AimdSpider(fetcher=fetcher, autothrottle=at)
+
+    async def run_stream() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        async for item in spider.stream():
+            out.append(item)
+        return out
+
+    items = asyncio.run(run_stream())
+    assert len(items) == len(urls)
+    # 遭遇 429 突发后的紧邻批次并发应已回落（<= 2），最终经健康波次恢复到 > 1
+    post_burst = [conc for idx, conc in fetcher.observed_concurrency if 4 <= idx <= 6]
+    assert min(post_burst) <= 2
+    assert at.desired_concurrency is not None and at.desired_concurrency >= 2
+
+    # 对比：AutoThrottle 默认 max_concurrency=None 保持静态 max_concurrency
+    legacy_at = AutoThrottle()
+    legacy_fetcher = _BurstFetcher()
+    legacy_spider = AimdSpider(fetcher=legacy_fetcher, autothrottle=legacy_at)
+    asyncio.run(_collect_stream(legacy_spider))
+    assert legacy_at.desired_concurrency is None
+    assert max(conc for _, conc in legacy_fetcher.observed_concurrency) == 4
+
+
+async def _collect_stream(spider: Spider) -> list[Any]:
+    return [item async for item in spider.stream()]

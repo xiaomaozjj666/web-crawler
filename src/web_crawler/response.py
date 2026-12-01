@@ -7,14 +7,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin
 
 from ._types import ResultList
 from .parser.selector import Selector
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .parser.adaptive import AdaptiveStorage
+    from .parser.markdown import (
+        BM25ContentFilter,
+        MarkdownResult,
+        PruningContentFilter,
+    )
 
 
 class Response:
@@ -93,6 +100,63 @@ class Response:
     def urljoin(self, href: str) -> str:
         """以本响应的 URL 为基准解析 ``href``（Scrapling/Scrapy 风格）。"""
         return urljoin(self.url, href)
+
+    def to_markdown(
+        self,
+        *,
+        fit: bool = False,
+        query: str | None = None,
+        citations: bool = False,
+        threshold: float = 0.48,
+        threshold_type: Literal["dynamic", "fixed"] = "dynamic",
+        min_word_threshold: int = 5,
+        bm25_threshold: float = 1.0,
+        content_filter: (
+            PruningContentFilter
+            | BM25ContentFilter
+            | Sequence[PruningContentFilter | BM25ContentFilter]
+            | None
+        ) = None,
+    ) -> MarkdownResult:
+        """把当前响应的 HTML 转换为结构化 :class:`~web_crawler.parser.markdown.MarkdownResult`。
+
+        默认惰性导入 ``web_crawler.parser.markdown``，并以 ``self.url`` 作为
+        尾注引用相对链接的基准地址。可按需开启 ``fit=True``（DOM 密度剪枝）、
+        ``query="..."``（BM25 查询过滤）与 ``citations=True``（去重尾注链接），
+        或直接传入自定义 ``content_filter``。
+        """
+        from .parser.markdown import (
+            BM25ContentFilter,
+            PruningContentFilter,
+            extract_markdown_result,
+        )
+
+        filters: list[PruningContentFilter | BM25ContentFilter] | None
+        if content_filter is not None:
+            if isinstance(content_filter, (PruningContentFilter, BM25ContentFilter)):
+                filters = [content_filter]
+            else:
+                filters = list(content_filter)
+        else:
+            built: list[PruningContentFilter | BM25ContentFilter] = []
+            if fit:
+                built.append(
+                    PruningContentFilter(
+                        threshold=threshold,
+                        threshold_type=threshold_type,
+                        min_word_threshold=min_word_threshold,
+                    )
+                )
+            if query and query.strip():
+                built.append(BM25ContentFilter(query, bm25_threshold=bm25_threshold))
+            filters = built or None
+
+        return extract_markdown_result(
+            self.selector,
+            base_url=self.url,
+            content_filter=filters,
+            citations=citations,
+        )
 
     def __repr__(self) -> str:
         return f"<Response {self.status} {self.url}>"

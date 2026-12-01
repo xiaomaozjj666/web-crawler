@@ -22,6 +22,7 @@ HTTP 层（:mod:`web_crawler.app._ui_http`）负责 Host / CSRF 校验与请求�
 from __future__ import annotations
 
 import logging
+import math
 from urllib.parse import urldefrag, urlparse
 
 from web_crawler._ssrf import is_power_mode, validate_url_host
@@ -30,6 +31,13 @@ from web_crawler.app._crawler_scan import _extract_page_meta, _is_page_document
 from web_crawler.app.crawler_net import PageParser, decode_text, extract_title
 from web_crawler.app.crawler_report import extract_markdown
 from web_crawler.exceptions import UnsafeTargetError
+from web_crawler.parser.markdown import (
+    BM25ContentFilter,
+    ContentFilter,
+    MarkdownResult,
+    PruningContentFilter,
+    extract_markdown_result,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -141,11 +149,59 @@ def _render_markdown(html: str, page_url: str) -> str:
         return ""
 
 
+def _validated_threshold(raw: object) -> float | None:
+    """校验可选的 ``threshold`` 剪枝阈值（``[0.0, 1.0]`` 有限浮点数）。"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ScrapeError(400, "invalid_threshold", "threshold 必须是 0.0 到 1.0 之间的数字")
+    try:
+        value = float(str(raw).strip()) if isinstance(raw, str) else float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ScrapeError(400, "invalid_threshold", f"无效的 threshold 参数：{raw!r}") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ScrapeError(
+            400, "invalid_threshold", f"threshold 必须在 [0.0, 1.0] 范围内，收到 {raw!r}"
+        )
+    return value
+
+
+def _render_markdown_result(
+    html: str,
+    page_url: str,
+    *,
+    fit: bool,
+    query: str,
+    citations: bool,
+    threshold: float | None,
+) -> MarkdownResult:
+    """按需渲染完整 Markdown、fit_markdown 及尾注引用；异常时优雅降级。"""
+    filters: list[ContentFilter] = []
+    if fit or threshold is not None:
+        filters.append(PruningContentFilter(threshold=0.48 if threshold is None else threshold))
+    if query.strip():
+        filters.append(BM25ContentFilter(query))
+    try:
+        return extract_markdown_result(
+            html,
+            base_url=page_url,
+            content_filter=filters or None,
+            citations=citations,
+        )
+    except Exception as exc:  # pragma: no cover - lxml 对畸形 DOM 的兜底
+        _log.warning("markdown extraction failed for %s: %s", page_url, exc)
+        return MarkdownResult(raw_markdown="", fit_markdown="")
+
+
 def scrape_page(
     url: str,
     *,
     include_html: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    fit: bool = False,
+    query: str = "",
+    citations: bool = False,
+    threshold: float | None = None,
 ) -> dict[str, object]:
     """抓取单个 URL 并同步返回全部产物（不落盘、不下载子资源）。
 
@@ -154,14 +210,18 @@ def scrape_page(
     dict
         ``url`` / ``status_code`` / ``content_type`` / ``title`` / ``markdown``
         / ``html``（未请求时为 ``None``）/ ``links`` / ``metadata``
-        （``description`` / ``lang``）。
+        （``description`` / ``lang``）；按需附加 ``fit_markdown``、
+        ``markdown_with_citations`` 与 ``references_markdown``。
 
     Raises
     ------
     ScrapeError
-        非法 URL（400）、SSRF 拒绝（400）、上游失败（502）、非 HTML（415）。
+        非法参数/URL（400）、SSRF 拒绝（400）、上游失败（502）、非 HTML（415）。
     """
     target = _validated_url(url)
+    if not isinstance(query, str):
+        raise ScrapeError(400, "invalid_query", "query 必须是字符串")
+    parsed_threshold = _validated_threshold(threshold)
 
     response_meta: dict[str, object] = {}
     try:
@@ -199,18 +259,41 @@ def scrape_page(
     if not isinstance(status_code, int) or isinstance(status_code, bool):
         status_code = 200  # 抓取成功但上游未回传状态（自定义 fetcher）时的兜底
 
+    want_fit = bool(fit or query.strip() or parsed_threshold is not None)
+    want_advanced = want_fit or citations
+
     if not html.strip():
         description, lang = "", ""
         markdown = ""
+        fit_markdown = ""
+        markdown_with_citations = ""
+        references_markdown = ""
         links: list[str] = []
         title = ""
     else:
         title = extract_title(html)
         description, lang = _extract_page_meta(html)
-        markdown = _render_markdown(html, target)
+        if want_advanced:
+            md_res = _render_markdown_result(
+                html,
+                target,
+                fit=fit,
+                query=query,
+                citations=citations,
+                threshold=parsed_threshold,
+            )
+            markdown = md_res.raw_markdown
+            fit_markdown = md_res.fit_markdown
+            markdown_with_citations = md_res.markdown_with_citations
+            references_markdown = md_res.references_markdown
+        else:
+            markdown = _render_markdown(html, target)
+            fit_markdown = ""
+            markdown_with_citations = ""
+            references_markdown = ""
         links = _page_links(html, target)
 
-    return {
+    payload: dict[str, object] = {
         "url": target,
         "status_code": status_code,
         "content_type": content_type,
@@ -220,6 +303,12 @@ def scrape_page(
         "links": links,
         "metadata": {"description": description, "lang": lang},
     }
+    if want_fit:
+        payload["fit_markdown"] = fit_markdown
+    if citations:
+        payload["markdown_with_citations"] = markdown_with_citations
+        payload["references_markdown"] = references_markdown
+    return payload
 
 
 __all__ = [

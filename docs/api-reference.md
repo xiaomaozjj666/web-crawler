@@ -39,12 +39,13 @@
 
 ::: web_crawler.fetchers._base.BaseFetcher
 
-`Response` — 统一响应对象，内置 `.css()` / `.xpath()` / `.json()` / `urljoin()` 助手。
+`Response` — 统一响应对象，内置 `.css()` / `.xpath()` / `.json()` / `urljoin()` / `.to_markdown()` 助手。
 
 ::: web_crawler.response.Response
 
 `SessionPool` — `curl_cffi` 会话池：指纹随会话轮换（round_robin / random）、
-LIFO 复用、空闲回收、连续失败淘汰与预热。
+LIFO 复用、空闲回收、连续失败/风控状态码（`blocked_status_codes`）淘汰、
+`max_usage_count` 轮换、`retire()` 与预热。
 
 ::: web_crawler.fetchers.session.SessionPool
 
@@ -106,6 +107,18 @@ API；指纹引擎与存储独立成模块，可单独复用。
 
 ::: web_crawler.parser.links.Link
 
+`PruningContentFilter` / `BM25ContentFilter` / `MarkdownResult` / `extract_markdown` / `extract_markdown_result` — Crawl4AI 风格结构化 Markdown 提取、DOM 密度剪枝、BM25 查询过滤（CJK+EN 分词）与去重尾注引用（`[label][N]` + `[N]: url`）。
+
+::: web_crawler.parser.markdown.PruningContentFilter
+
+::: web_crawler.parser.markdown.BM25ContentFilter
+
+::: web_crawler.parser.markdown.MarkdownResult
+
+::: web_crawler.parser.markdown.extract_markdown
+
+::: web_crawler.parser.markdown.extract_markdown_result
+
 ## Spider 框架 {: #spider-framework }
 
 回调驱动的爬虫框架：优先级调度、域名过滤、指纹去重、失败重试、robots 遵守、
@@ -157,7 +170,8 @@ API；指纹引擎与存储独立成模块，可单独复用。
 ::: web_crawler.spider.cache.CacheMiddleware
 
 `AutoThrottle` — 按域自适应限速器：EMA 延迟反馈 + 失败惩罚 + 目标并发换算
-（对齐 Scrapy 语义）。
+（对齐 Scrapy 语义），可选开启 AIMD 动态并发调节（`max_concurrency` /
+`desired_concurrency`）。
 
 ::: web_crawler.spider.autothrottle.AutoThrottle
 
@@ -343,6 +357,7 @@ guard / checkpoint / screenshot / humanize_input 等能力独立开关。
 ## MCP 服务器 {: #mcp }
 
 `ReverseMCPServer` — JSON-RPC over stdio 的 MCP 服务，向 Claude Desktop /
-Cursor 等 AI 客户端暴露 JS 逆向与授权侦察工具。
+Cursor 等 AI 客户端暴露单页抓取（`scrape_url`）、站点拓扑发现（`map_site`）、
+JS 逆向与授权侦察工具。
 
 ::: web_crawler.mcp.server.ReverseMCPServer

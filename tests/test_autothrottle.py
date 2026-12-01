@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from web_crawler import Response, Spider
+from web_crawler.exceptions import ConfigError
 from web_crawler.spider import AutoThrottle
 
 # ===========================================================================
@@ -644,3 +646,100 @@ def test_concurrent_lru_cap_holds_under_eviction_stress() -> None:
     assert len(stats) <= 4
     # 淘汰重置 samples（冷启动）：总量按上界断言
     assert sum(snap["samples"] for snap in stats.values()) <= n_threads * n_iters
+
+
+# ===========================================================================
+# WC-3：AIMD 自适应并发控制（opt-in max_concurrency）
+# ===========================================================================
+
+
+def test_aimd_disabled_by_default_preserves_legacy_behavior() -> None:
+    """默认 max_concurrency=None 时关闭 AIMD，desired_concurrency 为 None 且 error_rate 为 0。"""
+    at = AutoThrottle()
+    assert at.max_concurrency is None
+    assert at.desired_concurrency is None
+    assert at.error_rate == 0.0
+    at.note_response("example.com", 0.2, False)
+    at.note_response("example.com", 0.2, False)
+    assert at.desired_concurrency is None
+    assert at.error_rate == 0.0
+
+
+def test_aimd_halves_on_consecutive_failures_and_recovers_additively() -> None:
+    """连续 >= 2 次失败乘性减半；持续健康响应后按 +1 线性恢复直至 max_concurrency。"""
+    at = AutoThrottle(
+        min_concurrency=1,
+        max_concurrency=8,
+        error_rate_threshold=0.2,
+        window_size=10,
+    )
+    assert at.desired_concurrency == 8
+
+    # 1 次孤立失败（窗口样本不足 5 且未连续 2 次）：保持 8
+    at.note_response("a.com", 0.1, False)
+    assert at.desired_concurrency == 8
+
+    # 连续第 2 次失败：8 -> 4
+    at.note_response("a.com", 0.1, False)
+    assert at.desired_concurrency == 4
+
+    # 连续第 3 次失败：4 -> 2
+    at.note_response("a.com", 0.1, False)
+    assert at.desired_concurrency == 2
+
+    # 连续第 4 次失败：2 -> 1（触底 min_concurrency）
+    at.note_response("a.com", 0.1, False)
+    assert at.desired_concurrency == 1
+    at.note_response("a.com", 0.1, False)
+    assert at.desired_concurrency == 1
+
+    # 持续健康响应把窗口错误率冲刷到阈值以下并逐级 +1 恢复到 8
+    seen: list[int] = []
+    for _ in range(60):
+        at.note_response("a.com", 0.05, True)
+        val = at.desired_concurrency
+        assert val is not None
+        if not seen or seen[-1] != val:
+            seen.append(val)
+    assert seen[-1] == 8
+    # 恢复阶段单步 +1，绝不跳跃
+    for prev, nxt in itertools.pairwise(seen):
+        assert nxt == prev + 1
+    assert at.error_rate == 0.0
+
+
+def test_aimd_halves_on_sliding_window_error_rate_breach() -> None:
+    """即使没有连续 2 次失败，滑动窗口错误率达到阈值同样触发乘性减半。"""
+    at = AutoThrottle(
+        min_concurrency=1,
+        max_concurrency=8,
+        error_rate_threshold=0.25,
+        window_size=8,
+    )
+    # 交替 3 成功 + 1 失败 + 3 成功 + 1 失败 -> 8 样本中 2 失败 = 25% >= 0.25
+    for ok in (True, True, True, False, True, True, True, False):
+        at.note_response("b.com", 0.1, ok)
+    assert at.error_rate == pytest.approx(0.25)
+    assert at.desired_concurrency == 4
+
+
+def test_aimd_parameter_validation() -> None:
+    """非法 AIMD 参数立即抛 ConfigError。"""
+    with pytest.raises(ConfigError):
+        AutoThrottle(min_concurrency=0, max_concurrency=4)
+    with pytest.raises(ConfigError):
+        AutoThrottle(min_concurrency=True, max_concurrency=4)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError):
+        AutoThrottle(min_concurrency=4, max_concurrency=2)
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=True)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=4, error_rate_threshold=0.0)
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=4, error_rate_threshold=1.5)
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=4, error_rate_threshold=float("nan"))
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=4, window_size=0)
+    with pytest.raises(ConfigError):
+        AutoThrottle(max_concurrency=4, window_size=False)  # type: ignore[arg-type]
