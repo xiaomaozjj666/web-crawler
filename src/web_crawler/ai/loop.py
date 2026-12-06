@@ -21,6 +21,7 @@ from typing import Any
 
 from ..exceptions import ConfigError
 from .llm import LLMMessage, LLMProvider
+from .output_compress import compress_crawl_output
 
 # 触发循环检测的最小重复次数
 _DEFAULT_LOOP_THRESHOLD = 3
@@ -37,6 +38,8 @@ _COMPRESS_SYSTEM_PROMPT = (
 # 累积摘要字符上限。超长任务多次压缩后，摘要本身可能消耗过多 token，
 # 与压缩初衷相悖；超过上限时截断保留最新部分。
 _MAX_SUMMARY_LEN = 2000
+# 送给摘要模型前的历史 JSON 字符预算（超出时由结构化压缩器去重保错）。
+_MAX_COMPRESS_INPUT_CHARS = 8000
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +280,8 @@ class ContextCompressor:
             return ""
         try:
             body = json.dumps(entries, ensure_ascii=False, default=str)
+            if len(body) > _MAX_COMPRESS_INPUT_CHARS:
+                body = compress_crawl_output(entries, max_chars=_MAX_COMPRESS_INPUT_CHARS).text
             messages = [
                 LLMMessage("system", _COMPRESS_SYSTEM_PROMPT),
                 LLMMessage("user", f"历史动作列表：\n{body}"),
@@ -291,6 +296,8 @@ class ContextCompressor:
             return ""
         try:
             body = json.dumps(entries, ensure_ascii=False, default=str)
+            if len(body) > _MAX_COMPRESS_INPUT_CHARS:
+                body = compress_crawl_output(entries, max_chars=_MAX_COMPRESS_INPUT_CHARS).text
             messages = [
                 LLMMessage("system", _COMPRESS_SYSTEM_PROMPT),
                 LLMMessage("user", f"历史动作列表：\n{body}"),

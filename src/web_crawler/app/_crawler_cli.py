@@ -86,6 +86,8 @@ Examples:
   %(prog)s --load-config my_project.json
   %(prog)s --url https://example.com --save-config my_project.json
   %(prog)s --verify-offline ./crawler_output --json
+  %(prog)s channels list --json
+  %(prog)s doctor --json
         """,
     )
     parser.add_argument(

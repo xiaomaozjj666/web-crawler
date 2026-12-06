@@ -146,6 +146,20 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ImageCaptchaSolver": ("web_crawler.ai.image_captcha", "ImageCaptchaSolver"),
     "ReverseAgent": ("web_crawler.ai.reverse_agent", "ReverseAgent"),
     "ReverseAgentConfig": ("web_crawler.ai.reverse_agent", "ReverseAgentConfig"),
+    # ai — 结构化输出压缩（headroom/rtk 风格）
+    "CompressedPayload": ("web_crawler.ai.output_compress", "CompressedPayload"),
+    "compress_crawl_output": ("web_crawler.ai.output_compress", "compress_crawl_output"),
+    # channels — 站点适配器注册表与健康自检（Agent-Reach 风格）
+    "ChannelAdapter": ("web_crawler.channels.base", "ChannelAdapter"),
+    "ChannelEngagement": ("web_crawler.channels.base", "ChannelEngagement"),
+    "ChannelReadiness": ("web_crawler.channels.base", "ChannelReadiness"),
+    "ChannelRecord": ("web_crawler.channels.base", "ChannelRecord"),
+    "ChannelResult": ("web_crawler.channels.base", "ChannelResult"),
+    "ChannelRegistry": ("web_crawler.channels.registry", "ChannelRegistry"),
+    "create_default_registry": ("web_crawler.channels.registry", "create_default_registry"),
+    "get_default_registry": ("web_crawler.channels.registry", "get_default_registry"),
+    "ChannelDoctorReport": ("web_crawler.channels.doctor", "ChannelDoctorReport"),
+    "diagnose_channels": ("web_crawler.channels.doctor", "diagnose_channels"),
     # MCP 服务器
     "ReverseMCPServer": ("web_crawler.mcp.server", "ReverseMCPServer"),
 }
@@ -167,6 +181,15 @@ __all__ = [
     "CamoufoxFetcher",
     "CaptchaManager",
     "CaptchaType",
+    # channels
+    "ChannelAdapter",
+    "ChannelDoctorReport",
+    "ChannelEngagement",
+    "ChannelReadiness",
+    "ChannelRecord",
+    "ChannelRegistry",
+    "ChannelResult",
+    "CompressedPayload",
     "ConfigError",
     "CoverageReport",
     "CrawlSpider",
@@ -231,11 +254,15 @@ __all__ = [
     "__version__",
     "available_providers",
     "best_match",
+    "compress_crawl_output",
     "compute_fingerprint",
+    "create_default_registry",
     "detect_block",
+    "diagnose_channels",
     "extract_markdown",
     "extract_markdown_result",
     "generate_combined_script",
+    "get_default_registry",
     # ai
     "get_provider",
     "register_provider",
@@ -280,6 +307,20 @@ if TYPE_CHECKING:
         available_providers,
         get_provider,
         register_provider,
+    )
+    from .ai.output_compress import CompressedPayload, compress_crawl_output
+    from .channels.base import (
+        ChannelAdapter,
+        ChannelEngagement,
+        ChannelReadiness,
+        ChannelRecord,
+        ChannelResult,
+    )
+    from .channels.doctor import ChannelDoctorReport, diagnose_channels
+    from .channels.registry import (
+        ChannelRegistry,
+        create_default_registry,
+        get_default_registry,
     )
     from .exceptions import (
         AIProviderError,

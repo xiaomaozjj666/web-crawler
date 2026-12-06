@@ -359,6 +359,11 @@ def _crawl(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    from web_crawler.channels.cli import is_channels_invocation, run_channels_cli
+
+    if is_channels_invocation(sys.argv[1:]):
+        raise SystemExit(run_channels_cli(sys.argv[1:]))
+
     parser = build_parser()
     try:
         args = parser.parse_args()

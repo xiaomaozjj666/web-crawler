@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._jsonutil import extract_json as _extract_json
 from .llm import LLMMessage, LLMProvider, get_provider
+from .output_compress import compress_crawl_output
 
 if TYPE_CHECKING:
     from ..parser.selector import Selector
@@ -89,12 +90,14 @@ class AIExtractor:
         model: str | None = None,
         max_html_chars: int = 12000,
         max_heal_rounds: int = 2,
+        compress_html: bool = True,
     ) -> None:
         if provider is None:
             provider = get_provider(model=model) if model else get_provider()
         self.provider = provider
         self.max_html_chars = max_html_chars
         self.max_heal_rounds = max_heal_rounds
+        self.compress_html = compress_html
 
     # -- prompt building ----------------------------------------------------
     def _html_sample(self, sel: Selector) -> str:
@@ -102,6 +105,10 @@ class AIExtractor:
         html = getattr(sel, "html", None)
         if not isinstance(html, str):
             html = str(html)
+        if len(html) <= self.max_html_chars:
+            return html
+        if self.compress_html:
+            return compress_crawl_output(html, max_chars=self.max_html_chars).text
         return html[: self.max_html_chars]
 
     def _build_prompt(

@@ -511,4 +511,119 @@ def _build_full_tool_definitions() -> list[dict]:
                 "required": ["url"],
             },
         },
+        {
+            "name": "list_channels",
+            "description": (
+                "列出已注册的结构化站点通道适配器（如 xueqiu / announcement / v2ex / "
+                "bilibili / github / rss）及其支持的动作、域名与鉴权要求。"
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "channel_doctor",
+            "description": (
+                "诊断爬虫运行后端（httpx / curl_cffi / playwright / lxml / bs4）、代理环境变量与"
+                "各站点通道凭据就绪度，返回 healthy/degraded/unconfigured/error 与可执行 Fix 提示。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选通道名过滤列表，留空检查全部已注册通道",
+                    },
+                    "probe": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "是否对支持探活的通道发起轻量连通性探测（默认 false）",
+                    },
+                },
+            },
+        },
+        {
+            "name": "parse_channel",
+            "description": (
+                "使用指定站点通道适配器离线确定性解析原始 JSON/XML 载荷，输出标准化结构记录。"
+                "xueqiu 与 announcement 通道输出直接兼容 stock-research-system 舆情接入协议。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {
+                        "type": "string",
+                        "description": "通道名称（如 xueqiu / announcement / v2ex / bilibili / github / rss）",
+                    },
+                    "payload": {
+                        "type": "string",
+                        "description": "待解析的原始 JSON 或 XML 文本内容",
+                    },
+                    "action": {
+                        "type": "string",
+                        "description": "可选通道动作名（缺省使用通道默认动作）",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "可选证券代码上下文（如 SH600519）",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "可选来源 URL 元数据",
+                    },
+                    "bvid": {
+                        "type": "string",
+                        "description": "可选 B 站视频 BVID 上下文",
+                    },
+                },
+                "required": ["channel", "payload"],
+            },
+        },
+        {
+            "name": "fetch_channel",
+            "description": (
+                "按站点通道适配器构造目标 URL、经 SSRF 门禁校验后抓取并解析结构化记录。"
+                "支持 xueqiu / announcement / v2ex / bilibili / github / rss 等内置通道。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {
+                        "type": "string",
+                        "description": "通道名称",
+                    },
+                    "action": {
+                        "type": "string",
+                        "description": "可选动作名（如 statuses / hot / search / list / repo / feed）",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "股票代码（xueqiu / announcement）",
+                    },
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "repo": {"type": "string", "description": "GitHub 仓库（owner/name）"},
+                    "bvid": {"type": "string", "description": "B 站视频 BVID"},
+                    "cid": {"type": "string", "description": "B 站分 P CID"},
+                    "topic_id": {"type": "string", "description": "V2EX 主题 ID"},
+                    "node": {"type": "string", "description": "V2EX 节点名"},
+                    "art_code": {"type": "string", "description": "A 股公告 art_code"},
+                    "url": {"type": "string", "description": "RSS/Atom 订阅地址或直连 URL"},
+                    "count": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "返回条数/页大小（1-100，默认 20）",
+                    },
+                    "page": {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "页码（默认 1）",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "HTTP 请求超时秒数（1-120，默认 20）",
+                    },
+                },
+                "required": ["channel"],
+            },
+        },
     ]

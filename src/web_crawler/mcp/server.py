@@ -94,6 +94,7 @@ _FIELD_LIMITS: dict[str, int] = {
     "image": 5_000_000,  # solve_captcha_image base64
     "bg": 5_000_000,
     "slider": 5_000_000,
+    "payload": 5_000_000,  # parse_channel raw payload
     "evidence_id": 128,  # inspect_evidence
 }
 
@@ -124,6 +125,7 @@ from ._ssrf_gate import (  # noqa: F401
     _ip_is_global,
     _resolve_host_ips,
 )
+from ._tools_channels import ChannelToolsMixin
 from ._tools_evidence import EvidenceToolsMixin
 from ._tools_pentest import PentestToolsMixin, _parse_pentest_target  # noqa: F401
 from ._tools_reverse import ReverseToolsMixin
@@ -139,6 +141,7 @@ class ReverseMCPServer(
     ReverseToolsMixin,
     PentestToolsMixin,
     ScrapeToolsMixin,
+    ChannelToolsMixin,
     EvidenceToolsMixin,
     StdioTransportMixin,
 ):
@@ -561,6 +564,10 @@ class ReverseMCPServer(
             "list_evidence": self._tool_list_evidence,
             "scrape_url": self._tool_scrape_url,
             "map_site": self._tool_map_site,
+            "list_channels": self._tool_list_channels,
+            "channel_doctor": self._tool_channel_doctor,
+            "parse_channel": self._tool_parse_channel,
+            "fetch_channel": self._tool_fetch_channel,
         }
         handler = handlers.get(name)
         if handler is None:

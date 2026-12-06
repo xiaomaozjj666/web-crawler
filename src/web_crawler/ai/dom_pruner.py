@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .llm import LLMMessage, LLMProvider
+from .output_compress import compress_crawl_output
 
 if TYPE_CHECKING:
     from bs4 import Tag
@@ -219,7 +220,11 @@ class DomPruner:
         text = self._assemble_text(kept)
         truncated = len(text) > self.max_chars
         if truncated:
-            text = text[: self.max_chars] + "\n<!-- pruned: char-limit -->"
+            compressed = compress_crawl_output(text, max_chars=self.max_chars)
+            body = compressed.text
+            if len(body) > self.max_chars and not compressed.preserved_diagnostics:
+                body = body[: self.max_chars]
+            text = body + "\n<!-- pruned: char-limit -->"
 
         return PrunedDom(
             text=text,
@@ -244,7 +249,11 @@ class DomPruner:
         text = self._assemble_text(kept)
         truncated = len(text) > self.max_chars
         if truncated:
-            text = text[: self.max_chars] + "\n<!-- pruned: char-limit -->"
+            compressed = compress_crawl_output(text, max_chars=self.max_chars)
+            body = compressed.text
+            if len(body) > self.max_chars and not compressed.preserved_diagnostics:
+                body = body[: self.max_chars]
+            text = body + "\n<!-- pruned: char-limit -->"
 
         return PrunedDom(
             text=text,
