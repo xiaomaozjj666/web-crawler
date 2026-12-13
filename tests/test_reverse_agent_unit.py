@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from web_crawler.ai.captcha import CaptchaType
@@ -2585,6 +2586,7 @@ class TestAnalyzeCapturedJs:
     @staticmethod
     def _fake_resp(url: str, status: int = 200, text: str = "") -> MagicMock:
         resp = MagicMock()
+        resp.status = status
         resp.status_code = status
         resp.text = text
         resp.url = url
@@ -2602,7 +2604,7 @@ class TestAnalyzeCapturedJs:
         agent = _make_agent()
         client = self._fake_httpx_client([])
         client.get.side_effect = RuntimeError("network fail")
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(
                 ["https://x.example/a.js", "https://x.example/b.js"], ["sign"]
             )
@@ -2612,7 +2614,7 @@ class TestAnalyzeCapturedJs:
         """抓取脚本状态非 200 时返回 None。"""
         agent = _make_agent()
         client = self._fake_httpx_client([self._fake_resp("https://x.example/a.js", status=404)])
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["https://x.example/a.js"], ["sign"])
             assert result is None
 
@@ -2620,7 +2622,7 @@ class TestAnalyzeCapturedJs:
         """抓取脚本文本为空时返回 None。"""
         agent = _make_agent()
         client = self._fake_httpx_client([self._fake_resp("https://x.example/a.js")])
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["https://x.example/a.js"], ["sign"])
             assert result is None
 
@@ -2630,7 +2632,7 @@ class TestAnalyzeCapturedJs:
         client = self._fake_httpx_client(
             [self._fake_resp("http://127.0.0.1/a.js", status=200, text="code")]
         )
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["http://127.0.0.1/a.js"], ["sign"])
             assert result is None
         client.get.assert_not_called()
@@ -2642,7 +2644,7 @@ class TestAnalyzeCapturedJs:
             "https://x.example/big.js", text="x" * (agent._MAX_JS_FETCH_BYTES + 1)
         )
         client = self._fake_httpx_client([big])
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["https://x.example/big.js"], ["sign"])
             assert result is None
 
@@ -2659,7 +2661,7 @@ class TestAnalyzeCapturedJs:
         )
         agent = _track(ReverseAgent(config=cfg, provider=StubProvider()))
         client = self._fake_httpx_client([self._fake_resp("https://evil.com/a.js", text="code")])
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["https://evil.com/a.js"], ["sign"])
             assert result is None
         client.get.assert_not_called()
@@ -2670,7 +2672,7 @@ class TestAnalyzeCapturedJs:
         agent = _make_agent()
         client = self._fake_httpx_client([self._fake_resp("http://127.0.0.1/a.js", text="code")])
         client.__aenter__.return_value = client
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["http://127.0.0.1/a.js"], ["sign"])
             assert result is None
         client.get.assert_not_called()
@@ -2693,7 +2695,7 @@ class TestAnalyzeCapturedJs:
                 self._fake_resp("https://x.example/b.js", text="var sign = function() {};"),
             ]
         )
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(
                 ["https://x.example/a.js", "https://x.example/b.js"], ["sign"]
             )
@@ -2716,7 +2718,7 @@ class TestAnalyzeCapturedJs:
                 self._fake_resp("https://x.example/b.js", text="code"),
             ]
         )
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(
                 ["https://x.example/a.js", "https://x.example/b.js"], []
             )
@@ -3203,16 +3205,53 @@ class TestAnalyzeCapturedJsRedirect:
         """重定向后的最终 URL 不安全（内网 IP）→ 跳过该脚本。"""
         agent = _make_agent()
         client = MagicMock()
-        client.__enter__.return_value = client
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
         resp = MagicMock()
+        resp.status = 200
         resp.status_code = 200
         resp.text = "var x = 1;"
         resp.url = "http://169.254.169.254/latest"  # 重定向到链路本地
         resp.content = b"var x = 1;"
-        client.get.side_effect = [resp]
-        with patch("httpx.AsyncClient", return_value=client):
+        client.get = AsyncMock(side_effect=[resp])
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(["https://x.example/a.js"], ["sign"])
             assert result is None
+
+    async def test_redirect_to_intranet_has_zero_internal_transport(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """公网脚本 302 到内网时，主防护必须在第二跳传输前终止攻击链。"""
+        from web_crawler.ai._reverse_support import fetch_script_fragments
+        from web_crawler.fetchers._download import StreamContext
+        from web_crawler.fetchers.fetcher import AsyncFetcher
+
+        public_url = "http://8.8.8.8/a.js"
+        calls: list[str] = []
+        monkeypatch.delenv("WEB_CRAWLER_ALLOW_PRIVATE_HOSTS", raising=False)
+        monkeypatch.delenv("WEB_CRAWLER_POWER_MODE", raising=False)
+
+        def redirect_response() -> httpx.Response:
+            return httpx.Response(
+                302,
+                headers={"Location": "http://127.0.0.1/admin.js"},
+                request=httpx.Request("GET", public_url),
+            )
+
+        async def fake_send_once(self: AsyncFetcher, method: str, url: str, *args: Any) -> Any:
+            calls.append(url)
+            return redirect_response()
+
+        async def fake_stream_once(self: AsyncFetcher, method: str, url: str, *args: Any) -> Any:
+            calls.append(url)
+            return StreamContext(redirect_response(), None, fetcher=self, use_curl=False)
+
+        monkeypatch.setattr(AsyncFetcher, "_send_once_async", fake_send_once)
+        monkeypatch.setattr(AsyncFetcher, "_stream_once_async", fake_stream_once)
+        fragments = await fetch_script_fragments([public_url], None, max_bytes=1024)
+
+        assert fragments == []
+        assert calls == [public_url]
 
     @pytest.mark.asyncio
     async def test_analyze_captured_js_async_all_branches(self) -> None:
@@ -3227,6 +3266,7 @@ class TestAnalyzeCapturedJsRedirect:
 
         def _resp(url: str, status: int = 200, text: str = "") -> MagicMock:
             r = MagicMock()
+            r.status = status
             r.status_code = status
             r.text = text
             r.url = url
@@ -3245,7 +3285,7 @@ class TestAnalyzeCapturedJsRedirect:
         client.__aenter__.return_value = client
         client.__aexit__ = AsyncMock(return_value=False)
         client.get.side_effect = [redirect_bad, not_200, too_big, ok, RuntimeError("boom")]
-        with patch("httpx.AsyncClient", return_value=client):
+        with patch("web_crawler.fetchers.fetcher.AsyncFetcher", return_value=client):
             result = await agent._analyze_captured_js_async(
                 [
                     "https://x.example/a.js",

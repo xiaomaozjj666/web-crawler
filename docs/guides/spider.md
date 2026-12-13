@@ -141,9 +141,9 @@ class PoliteSpider(Spider):
     user_agent = "my-bot"  # robots.txt 检查使用的 UA（"*" 取所有 UA 规则的保守并集）
 ```
 
-行为细节：robots 拉取失败时保守视为允许（不让一次瞬时故障拦截整个爬取），
-404 视为全允许；`Crawl-delay` 并入上面的三源延迟取最保守者。实现与
-`AIScrapeAgent` 共用同一个 `RobotsPolicy`。
+行为细节：robots 拉取失败时安全拒绝后续页面请求（防止网络故障或 SSRF 拦截被
+降级为放行），明确的 4xx 响应视为未发布 robots 约束；`Crawl-delay` 并入上面的
+三源延迟取最保守者。实现与 `AIScrapeAgent` 共用同一个 `RobotsPolicy`。
 
 ## 下载中间件
 

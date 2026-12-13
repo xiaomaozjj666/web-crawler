@@ -22,14 +22,13 @@
 from __future__ import annotations
 
 import time
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from typing_extensions import Self
 
-from ..robots import RobotsPolicy
+from ..robots import RobotsPolicy, fetch_robots_text
 from .extractor import AIExtractor, ExtractionResult
 from .llm import LLMProvider
 
@@ -85,16 +84,8 @@ def _http_get_text(
     timeout: float = 10.0,
     user_agent: str = "web-crawler",
 ) -> str:
-    """轻量 GET（stdlib only）：仅用于 robots.txt 等元数据拉取。
-
-    不走重型 fetcher / 渲染，失败返回空串（等价于"无 robots 约束"）。
-    """
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return ""
+    """经主 Fetcher 有界拉取 robots.txt，失败交由策略层安全拒绝。"""
+    return fetch_robots_text(url, timeout=timeout, user_agent=user_agent)
 
 
 @dataclass

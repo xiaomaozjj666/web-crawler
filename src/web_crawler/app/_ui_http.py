@@ -36,7 +36,6 @@ from ._ui_helpers import (
     DEFAULT_BLOCK_KEYWORDS,
     PAGE,
     STATIC_DIR,
-    _is_loopback_host,
     _open_folder,
     _task_config_for_db,
 )
@@ -165,17 +164,15 @@ def _host_header_allowed(host_header: str, bind_host: str, bind_port: int) -> bo
     同为 ``attacker.com:port``，仅比对 ``Origin == Host`` 无法拦截；
     必须校验 Host 是否命中本地地址白名单（Jupyter 同款标准防护）。
 
-    校验策略与取舍（「远程可用性」vs「安全」）：
+    校验策略（远程可用性不得削弱 Host 白名单）：
 
-    - 回环绑定（默认 127.0.0.1:8765）：白名单 = ``{127.0.0.1, localhost,
-      [::1]}`` 加绑定地址自身，且端口必须精确匹配绑定端口。rebinding
-      域名不在白名单内，天然被拒。
-    - ``--allow-remote`` 远程绑定（0.0.0.0 等）：远程访问的主机名（局域网
-      IP / NAT 域名 / Docker 宿主机映射名）不可枚举，无法构建白名单。
-      此时保留「非空、无 userinfo 混淆、形式合法、端口匹配」下限校验，
-      挡住畸形与端口混淆请求；rebinding 域名在该模式下与正常远程访问
-      在 Host 上不可区分，安全边界由用户显式 ``--allow-remote`` 时自行
-      承担（控制面无鉴权，仅建议可信网络，与 CLI help 声明一致）。
+    - 白名单始终只含 ``127.0.0.1``、``localhost``、``[::1]`` 与具体的
+      绑定地址自身，端口必须精确匹配绑定端口。rebinding 域名不在白名单内，
+      无论绑定回环还是非回环地址都会被拒。
+    - 通配绑定（``0.0.0.0`` / ``::``）不是可访问的具体 Host，不加入白名单。
+      显式 ``--allow-remote`` 只放开绑定限制，从不代表信任任意 Host；远程
+      访问应绑定具体地址并使用该地址作为 Host，Docker 回环端口映射则可继续
+      使用 localhost。
     - Host 缺失（HTTP/1.0 客户端）：fail-closed 一律拒绝。HTTP/1.1
       （RFC 9112 §7.2）强制 Host，现代浏览器与 curl/httpx 默认携带；
       缺失只可能来自畸形或古老客户端，放行等于打开绕过 Host 校验的
@@ -199,13 +196,11 @@ def _host_header_allowed(host_header: str, bind_host: str, bind_port: int) -> bo
     elif bind_port != 80:
         return False
 
-    if _is_loopback_host(bind_host):
-        # 绑定主机为 IPv6 时取括号形式（与 Host 头的规范写法一致）
-        bind_norm = f"[{bind_host.lower()}]" if ":" in bind_host else bind_host.lower()
-        allowed = {"127.0.0.1", "localhost", "[::1]", bind_norm}
-        return host_part in allowed
-    # 远程绑定：形式合法 + 端口匹配即放行（取舍见 docstring）
-    return True
+    bind_norm = f"[{bind_host.lower()}]" if ":" in bind_host else bind_host.lower()
+    allowed = {"127.0.0.1", "localhost", "[::1]"}
+    if bind_norm not in {"0.0.0.0", "[::]"}:
+        allowed.add(bind_norm)
+    return host_part in allowed
 
 
 def _active_task_counts() -> dict[str, int]:

@@ -42,6 +42,6 @@ USER appuser
 # 暴露 Web UI 端口
 EXPOSE 8765
 
-# 默认命令：启动 Web UI，监听所有网卡（--allow-remote 为远程绑定放行，
-# 控制面无鉴权，仅在可信网络/容器内使用）
-CMD ["python", "-m", "web_crawler.app.ui", "--host", "0.0.0.0", "--port", "8765", "--allow-remote"]
+# 默认命令：仅监听容器回环地址。需要端口映射时须在部署侧显式覆盖命令，
+# 并同时配置访问控制；不要为远程可用而默认放开这个无鉴权控制面。
+CMD ["python", "-m", "web_crawler.app.ui", "--host", "127.0.0.1", "--port", "8765"]

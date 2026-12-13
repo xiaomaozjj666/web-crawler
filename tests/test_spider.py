@@ -1356,10 +1356,10 @@ def test_spider_robots_denied_request_is_filtered() -> None:
     assert spider._filter(Request("https://shop.example.com/public")) is True
 
 
-def test_spider_robots_fetch_failure_treated_as_allowed(
+def test_spider_robots_fetch_failure_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """robots.txt 拉取失败时保守视为允许，且同 host 不再重复外呼。"""
+    """robots.txt 拉取失败时安全拒绝，且同 host 不再重复外呼。"""
     fetch_calls: list[str] = []
 
     def fake_fetch(url: str) -> str:
@@ -1376,8 +1376,8 @@ def test_spider_robots_fetch_failure_treated_as_allowed(
 
     spider = S(fetcher=FakeFetcher(PAGES))
     spider.respect_robots = True
-    assert spider._robots_allowed("https://shop.example.com/a") is True
-    assert spider._robots_allowed("https://shop.example.com/b") is True
+    assert spider._robots_allowed("https://shop.example.com/a") is False
+    assert spider._robots_allowed("https://shop.example.com/b") is False
     # 失败判定被缓存：只外呼一次
     assert len(fetch_calls) == 1
 

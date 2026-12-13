@@ -10,6 +10,8 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
+from .fetchers._base import validate_url
+
 
 @dataclass
 class CrawlResult:
@@ -49,6 +51,8 @@ class Crawler:
         rp = RobotFileParser()
         robots_url = f"{scheme}://{domain}/robots.txt"
         try:
+            # robots 拉取同样过统一 SSRF 静态校验（私网/环回/链路本地拒绝）
+            validate_url(robots_url)
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(robots_url)
                 if resp.status_code == 200:
@@ -94,9 +98,21 @@ class Crawler:
         await self._throttle(url)
 
         try:
+            # 抓取入口统一 SSRF 校验：私网/环回/链路本地（含云元数据）直接拒绝
+            validate_url(url)
             if not await self._can_fetch(url):
                 return CrawlResult(url=url, status_code=403, error="Blocked by robots.txt")
-            response = await client.get(url, timeout=self.timeout)
+            # 手动跟随重定向：每一跳都重新校验目标，杜绝跳向内网（自动跟随无此保障）
+            response = await client.get(url, timeout=self.timeout, follow_redirects=False)
+            for _ in range(5):
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = response.headers.get("location")
+                if not location:
+                    break
+                next_url = urljoin(str(response.url), location)
+                validate_url(next_url)
+                response = await client.get(next_url, timeout=self.timeout, follow_redirects=False)
             links = self._extract_links(url, response.text)
             return CrawlResult(url=url, status_code=response.status_code, links=links)
         except httpx.TimeoutException:
@@ -125,11 +141,12 @@ class Crawler:
                             seen.add(link)
                             queue.append(link)
 
-        # 复用单个 AsyncClient 以利用 HTTP keep-alive 连接池
+        # 复用单个 AsyncClient 以利用 HTTP keep-alive 连接池；
+        # 重定向由 fetch() 手动逐跳校验处理，客户端层不再自动跟随
         async with httpx.AsyncClient(
             timeout=self.timeout,
             headers={"User-Agent": self.user_agent},
-            follow_redirects=True,
+            follow_redirects=False,
         ) as client:
             while queue and len(results) < max_pages:
                 batch = queue[: max_pages - len(results)]

@@ -87,8 +87,8 @@ def test_robots_policy_parser_cache_hit() -> None:
     assert len(calls) == 1
 
 
-def test_robots_policy_parser_fetch_error_falls_back() -> None:
-    """fetch_text 抛错时回退到空 robots，allowed 仍返回 True。"""
+def test_robots_policy_parser_fetch_error_fails_closed() -> None:
+    """fetch_text 抛错时缓存全站拒绝，allowed 返回 False。"""
     policy = RobotsPolicy()
 
     def fetch_text(url: str) -> str:
@@ -96,8 +96,7 @@ def test_robots_policy_parser_fetch_error_falls_back() -> None:
 
     rp = policy._parser_for("https://example.com/x", fetch_text)
     assert rp is not None
-    # 空 robots 允许所有
-    assert policy.allowed("https://example.com/x", fetch_text) is True
+    assert policy.allowed("https://example.com/x", fetch_text) is False
 
 
 def test_robots_policy_allowed_disallow() -> None:
@@ -137,48 +136,34 @@ def test_robots_policy_different_hosts_cached_separately() -> None:
 
 
 # ---------------------------------------------------------------------------
-# fetch_robots_text 测试（标准库默认拉取函数，mock urlopen，无真实网络）
+# fetch_robots_text 测试（主 Fetcher，全程 mock，无真实网络）
 # ---------------------------------------------------------------------------
 
 
-class _FakeUrlopenResp:
-    """模拟 urllib.request.urlopen 返回的上下文管理器响应。"""
-
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def read(self) -> bytes:
-        return self._data
-
-    def __enter__(self) -> _FakeUrlopenResp:
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        return None
-
-
 def test_fetch_robots_text_reads_and_decodes() -> None:
-    """fetch_robots_text 用 urlopen 拉取 robots.txt 并按 utf-8 解码返回。"""
-    from web_crawler.robots import fetch_robots_text
+    """robots.txt 经主 Fetcher 拉取，并显式传递流式字节上限。"""
+    from web_crawler.robots import ROBOTS_MAX_BYTES, fetch_robots_text
 
+    url = "https://example.com/robots.txt"
     body = "User-agent: *\nDisallow: /private\n"
-    with patch(
-        "web_crawler.robots.urllib.request.urlopen",
-        return_value=_FakeUrlopenResp(body.encode("utf-8")),
-    ) as mock_urlopen:
-        text = fetch_robots_text("https://example.com/robots.txt", timeout=5.0)
+    with patch("web_crawler.fetchers.fetcher.Fetcher") as fetcher_cls:
+        fetcher = fetcher_cls.return_value
+        fetcher.__enter__.return_value = fetcher
+        fetcher.get.return_value = _make_response(body=body.encode(), url=url)
+        text = fetch_robots_text(url, timeout=5.0)
     assert text == body
-    mock_urlopen.assert_called_once_with("https://example.com/robots.txt", timeout=5.0)
+    fetcher_cls.assert_called_once_with(timeout=5.0, extra_headers={"User-Agent": "web-crawler"})
+    fetcher.get.assert_called_once_with(url, max_bytes=ROBOTS_MAX_BYTES)
 
 
 def test_fetch_robots_text_decodes_invalid_bytes_with_replace() -> None:
     """非法 utf-8 字节按 errors=replace 解码，不抛错。"""
     from web_crawler.robots import fetch_robots_text
 
-    with patch(
-        "web_crawler.robots.urllib.request.urlopen",
-        return_value=_FakeUrlopenResp(b"\xff\xfeUser-agent: *"),
-    ):
+    with patch("web_crawler.fetchers.fetcher.Fetcher") as fetcher_cls:
+        fetcher = fetcher_cls.return_value
+        fetcher.__enter__.return_value = fetcher
+        fetcher.get.return_value = _make_response(body=b"\xff\xfeUser-agent: *")
         text = fetch_robots_text("https://example.com/robots.txt")
     assert "\ufffd" in text
     assert "User-agent: *" in text
@@ -682,8 +667,8 @@ def test_fetch_robots_uses_lightweight_http_and_throttles() -> None:
     assert mock_sleep.call_count >= 1
 
 
-def test_fetch_robots_http_failure_allows() -> None:
-    """robots.txt 拉取失败（网络错误）时回退为允许访问。"""
+def test_fetch_robots_http_failure_denies() -> None:
+    """robots.txt 网络失败必须安全拒绝，不能继续抓取页面。"""
     heavy = MagicMock()
     heavy.get.return_value = _make_response(status=200, body=b"<html>ok</html>")
     agent = AIScrapeAgent(
@@ -693,11 +678,12 @@ def test_fetch_robots_http_failure_allows() -> None:
         min_delay=0.0,
     )
     with (
-        patch("web_crawler.ai.agent._http_get_text", return_value=""),
+        patch("web_crawler.ai.agent._http_get_text", side_effect=OSError("offline")),
         patch("web_crawler.ai.agent.time.sleep"),
+        pytest.raises(PermissionError, match="robots.txt disallows"),
     ):
-        resp = agent.fetch("https://example.com/page")
-    assert resp.status == 200
+        agent.fetch("https://example.com/page")
+    heavy.get.assert_not_called()
 
 
 # ===========================================================================
@@ -718,23 +704,47 @@ def test_retry_after_exponential_backoff_capped() -> None:
 
 
 # ===========================================================================
-# _http_get_text：robots.txt 轻量拉取（stdlib only）
+# _http_get_text：复用主 robots 防护，失败安全拒绝
 # ===========================================================================
 
 
 def test_http_get_text_success() -> None:
-    """轻量 GET 成功时返回解码后的文本。"""
-    fake_resp = MagicMock()
-    fake_resp.read.return_value = b"User-agent: *\nDisallow: /private\n"
-    fake_resp.__enter__.return_value = fake_resp
-    fake_resp.__exit__.return_value = False
-    with patch("urllib.request.urlopen", return_value=fake_resp):
-        text = _http_get_text("https://example.com/robots.txt")
-    assert text == "User-agent: *\nDisallow: /private\n"
+    """agent 的轻量入口委托统一 robots 拉取并保留 UA/超时。"""
+    url = "https://example.com/robots.txt"
+    with patch("web_crawler.ai.agent.fetch_robots_text", return_value="rules") as mock_fetch:
+        assert _http_get_text(url, timeout=3.0, user_agent="mybot") == "rules"
+    mock_fetch.assert_called_once_with(url, timeout=3.0, user_agent="mybot")
 
 
-def test_http_get_text_failure_returns_empty() -> None:
-    """轻量 GET 抛异常（网络错误/超时）→ 回退为空串。"""
-    with patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
-        text = _http_get_text("https://example.com/robots.txt")
-    assert text == ""
+def test_http_get_text_failure_propagates() -> None:
+    """网络错误不得转成空 robots 文本，应交给 RobotsPolicy 安全拒绝。"""
+    with (
+        patch("web_crawler.ai.agent.fetch_robots_text", side_effect=OSError("offline")),
+        pytest.raises(OSError, match="offline"),
+    ):
+        _http_get_text("https://example.com/robots.txt")
+
+
+def test_agent_intranet_robots_attack_has_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """内网 URL 的 robots→页面攻击链在任何传输前被截断。"""
+    from web_crawler.fetchers.fetcher import Fetcher
+
+    monkeypatch.delenv("WEB_CRAWLER_ALLOW_PRIVATE_HOSTS", raising=False)
+    monkeypatch.delenv("WEB_CRAWLER_POWER_MODE", raising=False)
+    transport_calls: list[str] = []
+
+    def forbidden_transport(self: Fetcher, *args: Any, **kwargs: Any) -> Any:
+        transport_calls.append(str(args[1] if len(args) > 1 else args))
+        raise AssertionError("intranet URL reached transport")
+
+    monkeypatch.setattr(Fetcher, "_send_with_redirects_sync", forbidden_transport)
+    monkeypatch.setattr(Fetcher, "_stream_with_redirects_sync", forbidden_transport)
+    agent = AIScrapeAgent(extractor=_DummyExtractor(), min_delay=0.0, respect_robots=True)
+    try:
+        with pytest.raises(PermissionError, match="robots.txt disallows"):
+            agent.fetch("http://127.0.0.1/admin")
+    finally:
+        agent.close()
+    assert transport_calls == []

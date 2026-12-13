@@ -1,8 +1,10 @@
 services:
   web-crawler:
     build: .
+    # Docker 端口转发要求进程监听容器网卡，但宿主机仅发布到回环地址。
+    command: ["python", "-m", "web_crawler.app.ui", "--host", "0.0.0.0", "--port", "8765", "--allow-remote"]
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
     volumes:
       - ./crawler_output:/app/crawler_output
       - ./reverse_screenshots:/app/reverse_screenshots

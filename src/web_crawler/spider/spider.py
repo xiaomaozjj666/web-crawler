@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-from ..exceptions import ConfigError, WebCrawlerError
+from ..exceptions import ConfigError, FetchError, WebCrawlerError
 from ..response import Response
-from ..robots import RobotsPolicy, fetch_robots_text
+from ..robots import ROBOTS_MAX_BYTES, RobotsPolicy, fetch_robots_text
 from .autothrottle import AutoThrottle
 
 logger = logging.getLogger(__name__)
@@ -334,8 +334,8 @@ class Spider:
         """检查 ``url`` 是否被目标站点 robots.txt 允许（解析结果按 host 缓存）。
 
         委托公共 :class:`~web_crawler.robots.RobotsPolicy`（与
-        AIScrapeAgent 共用同一实现）：robots.txt 拉取失败时保守视为
-        允许，不让一次瞬时故障拦截整个爬取；404 视为全允许。
+        AIScrapeAgent 共用同一实现）：robots.txt 拉取失败时安全拒绝，
+        防止网络故障或 SSRF 拦截被降级为放行；404 视为全允许。
         """
         if not self.respect_robots:
             return True
@@ -357,19 +357,22 @@ class Spider:
         """经当前 fetcher 的异步统一管线拉取 robots.txt。
 
         与页面请求共享 SSRF 校验、代理、TLS 指纹、重定向和超时配置；
-        非成功状态按空规则处理，与旧 urllib 路径的 HTTPError 语义一致。
+        响应体使用统一上限。4xx（429 除外）按空规则处理，网络错误与
+        429/5xx 交由 :class:`RobotsPolicy` 安全拒绝。
         """
         assert self.fetcher is not None, "a fetcher must be provided to fetch robots.txt"
         async_get = getattr(self.fetcher, "async_get", None)
         if callable(async_get):
-            result = async_get(url)
+            result = async_get(url, max_bytes=ROBOTS_MAX_BYTES)
         else:
             # AsyncFetcher 的纯异步 API 名为 get()；自定义 fetcher 也可返回
             # 直接的 Response（保持 Spider 的可插拔后端约定）。
-            result = self.fetcher.get(url)
+            result = self.fetcher.get(url, max_bytes=ROBOTS_MAX_BYTES)
         response = await result if inspect.isawaitable(result) else result
-        if response.status >= 400:
+        if 400 <= response.status < 500 and response.status != 429:
             return ""
+        if response.status >= 400:
+            raise FetchError(f"robots.txt fetch failed with HTTP {response.status} for {url}")
         return response.text
 
     async def _robots_allowed_async(self, url: str) -> bool:

@@ -647,10 +647,7 @@ def test_stream_sleeps_by_robots_crawl_delay(monkeypatch: pytest.MonkeyPatch) ->
 def test_run_robots_fetch_failure_does_not_throttle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """robots.txt 拉取失败：保守视为无 Crawl-delay，不节流。
-
-    不注入缓存解析器，强制走真实 fetch_text 路径（被替换为抛错）。
-    """
+    """robots.txt 拉取失败无 Crawl-delay；start_urls 不做允许性过滤，故不节流。"""
     clock = FakeClock()
     sync_sleeps = _install_fake_time(monkeypatch, clock)
 

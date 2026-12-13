@@ -1,20 +1,25 @@
-"""robots.txt 闸门的公共实现：按主机缓存、拉取失败保守视为允许。
+"""robots.txt 闸门的公共实现：按主机缓存、拉取失败安全拒绝。
 
-供 Spider 框架与 AIScrapeAgent 共用；拉取方式经 ``fetch_text`` 注入，
-本模块自身不做网络 IO 之外的策略决策。
+供 Spider 框架与 AIScrapeAgent 共用；拉取方式经 ``fetch_text`` 注入。
+默认拉取统一走主 Fetcher，继承 SSRF/DNS 钉扎、逐跳重定向校验与流式限额。
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-import urllib.request
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
+from .exceptions import FetchError
+
 Group = tuple[list[str], list[tuple[str, str]]]
+
+# robots.txt 通常只有数 KiB；512 KiB 上限兼容大型站点，同时避免无界读取。
+ROBOTS_MAX_BYTES = 512 * 1024
+_DENIED_LINES = ["User-agent: *", "Disallow: /"]
 
 
 def _iter_groups(lines: list[str]) -> list[Group]:
@@ -88,10 +93,12 @@ def _first_crawl_delay(lines: list[str], user_agent: str) -> float | None:
 
 
 class RobotsPolicy:
-    """带按主机缓存的小型 ``robots.txt`` 闸门（仅用标准库）。
+    """带按主机缓存的小型 ``robots.txt`` 闸门。
 
-    ``fetch_text`` 由调用方注入：接收 robots.txt URL、返回其文本内容；
-    拉取失败（网络错误、超时）时按空规则解析，即保守视为全允许。
+    ``fetch_text`` 由调用方注入：接收 robots.txt URL、返回其文本内容。
+    拉取失败（网络错误、超时、SSRF 拒绝或响应超限）时缓存全站拒绝规则，
+    避免把防护失败降级为放行；站点明确返回 4xx 时可由拉取函数返回空文本，
+    表示未发布 robots 约束。
     """
 
     def __init__(self, user_agent: str = "*") -> None:
@@ -128,7 +135,7 @@ class RobotsPolicy:
             rp.parse(lines)
         except Exception:
             rp = RobotFileParser()
-            rp.parse([])
+            rp.parse(_DENIED_LINES)
             lines = []
         self._cache[host] = rp
         self._lines[host] = lines
@@ -156,9 +163,9 @@ class RobotsPolicy:
                 lines = fetched.splitlines()
                 rp.parse(lines)
             except Exception:
-                # 与同步路径一致：网络/SSRF/解析失败均按空规则放行并缓存。
+                # 网络/SSRF/解析失败均安全拒绝并缓存，不能降级成空规则放行。
                 rp = RobotFileParser()
-                rp.parse([])
+                rp.parse(_DENIED_LINES)
                 lines = []
             self._cache[host] = rp
             self._lines[host] = lines
@@ -212,8 +219,8 @@ class RobotsPolicy:
         兜底；纯数字以外的声明（负数、小数、文本）一律忽略。
 
         以下情形均返回 ``None``（调用方据此视为"站点未施加额外延迟要求"）：
-        站点未声明 Crawl-delay、声明值无效、robots.txt 拉取失败（按空规则
-        解析，保守视为允许故同样无延迟）。
+        站点未声明 Crawl-delay、声明值无效、robots.txt 拉取失败（安全拒绝
+        后续页面请求，且同样无可用延迟声明）。
 
         ``fetch_text`` 注入模式与 :meth:`allowed` 一致；缺省时回退模块级
         :func:`fetch_robots_text`（运行时解析，便于测试整体替换）。
@@ -237,7 +244,22 @@ class RobotsPolicy:
         return self._cached_crawl_delay(url, rp, host=host)
 
 
-def fetch_robots_text(url: str, timeout: float = 10.0) -> str:
-    """标准库默认拉取函数：Spider 等无自定义限速组件时使用。"""
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def fetch_robots_text(
+    url: str,
+    timeout: float = 10.0,
+    user_agent: str = "web-crawler",
+) -> str:
+    """经主 Fetcher 有界拉取 robots.txt。
+
+    4xx（429 除外）表示站点未提供可用 robots 约束，返回空文本；网络错误、
+    429/5xx、SSRF 拒绝与响应超限均抛错，由 :class:`RobotsPolicy` 安全拒绝。
+    """
+    from .fetchers.fetcher import Fetcher
+
+    with Fetcher(timeout=timeout, extra_headers={"User-Agent": user_agent}) as fetcher:
+        response = fetcher.get(url, max_bytes=ROBOTS_MAX_BYTES)
+    if 400 <= response.status < 500 and response.status != 429:
+        return ""
+    if response.status >= 400:
+        raise FetchError(f"robots.txt fetch failed with HTTP {response.status} for {url}")
+    return response.text

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -42,8 +44,8 @@ async def test_async_robots_uses_fetcher_ssrf_validation(
     async with Fetcher(resolve_hosts=False, allow_private_hosts=False) as fetcher:
         spider = _PageSpider(fetcher=fetcher)
         spider.respect_robots = True
-        # 拉取失败沿用 robots 的保守放行语义，但 SSRF 校验本身必须发生。
-        assert await spider._robots_allowed_async("http://127.0.0.1/private") is True
+        # SSRF 拒绝必须安全拒绝 robots 与后续页面请求，不能失败放行。
+        assert await spider._robots_allowed_async("http://127.0.0.1/private") is False
 
     assert validated == ["http://127.0.0.1/robots.txt"]
     assert transport_calls == []
@@ -125,14 +127,15 @@ def test_fetcher_get_default_limit_and_per_request_opt_out(
 def test_fetcher_get_max_bytes_rejects_oversized_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """同步普通 get 超限抛带 max_bytes 与实际长度的明确 FetchError。"""
+    """同步普通 get 显式上限走流式读取：超过 max_bytes 中途即抛明确 FetchError。"""
     url = "https://public.example/large"
     with Fetcher(allow_private_hosts=True, max_bytes=4) as fetcher:
-        monkeypatch.setattr(
-            fetcher,
-            "_send_with_redirects_sync",
-            lambda *args: _raw_response(url, b"12345"),
+        stream = SimpleNamespace(
+            raw=_raw_response(url, b"12345"),
+            iter_chunks=lambda chunk_size: iter([b"12345"]),
+            close=lambda: None,
         )
+        monkeypatch.setattr(fetcher, "_open_bounded_stream_sync", lambda *args: stream)
         with pytest.raises(FetchError, match=r"response exceeds max_bytes \(4 bytes\)"):
             fetcher.get(url)
 
@@ -141,7 +144,31 @@ def test_fetcher_get_max_bytes_rejects_oversized_response(
 async def test_async_fetcher_get_max_bytes_checks_decoded_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """异步 get 即使 Content-Length 未暴露真实大小，也按最终 body 复核。"""
+    """异步 get 显式上限走流式读取：Content-Length 未暴露真实大小也在读取中途拦截。"""
+    url = "https://public.example/large"
+
+    async def _aiter(chunk_size: int):
+        yield b"12345"
+
+    async def _aclose() -> None:
+        return None
+
+    async with AsyncFetcher(allow_private_hosts=True) as fetcher:
+        stream = SimpleNamespace(
+            raw=_raw_response(url, b"12345", content_length="3"),
+            aiter_chunks=lambda chunk_size: _aiter(chunk_size),
+            aclose=_aclose,
+        )
+        monkeypatch.setattr(fetcher, "_open_bounded_stream_async", AsyncMock(return_value=stream))
+        with pytest.raises(FetchError, match=r"streamed body exceeded the limit"):
+            await fetcher.get(url, max_bytes=4)
+
+
+@pytest.mark.asyncio
+async def test_async_fetcher_get_max_bytes_checks_decoded_body_with_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """带查询参数的请求保留整包路径：Content-Length 未暴露真实大小，按最终 body 复核。"""
     url = "https://public.example/large"
 
     async def fake_send(*args: Any) -> httpx.Response:
@@ -150,7 +177,7 @@ async def test_async_fetcher_get_max_bytes_checks_decoded_body(
     async with AsyncFetcher(allow_private_hosts=True) as fetcher:
         monkeypatch.setattr(fetcher, "_send_with_redirects_async", fake_send)
         with pytest.raises(FetchError, match=r"received 5 bytes"):
-            await fetcher.get(url, max_bytes=4)
+            await fetcher.get(url, params={"x": "1"}, max_bytes=4)
 
 
 def test_fetcher_get_rejects_negative_max_bytes_before_transport() -> None:

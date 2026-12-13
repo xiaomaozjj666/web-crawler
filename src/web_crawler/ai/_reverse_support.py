@@ -360,28 +360,30 @@ async def fetch_script_fragments(
     *,
     max_bytes: int,
 ) -> list[JSFragment]:
-    """异步拉取脚本源码并构造 JSFragment 列表（httpx.AsyncClient，不阻塞事件循环）。
+    """异步拉取脚本源码并构造 JSFragment 列表。
 
-    超过 ``max_bytes``、状态码非 200、内容为空或 URL 未通过 SSRF 校验的
-    脚本一律跳过；单个脚本拉取失败不影响其余脚本。
+    统一经主 :class:`AsyncFetcher` 管线执行：入口及逐跳重定向 SSRF 校验、
+    连接层 DNS 钉扎、解码时分块限额均由同一实现承载。超过 ``max_bytes``、
+    状态码非 200、内容为空、最终 URL 未通过白名单或任一请求失败的脚本跳过；
+    单个脚本失败不影响其余脚本。
     """
-    import httpx
+    from ..fetchers.fetcher import AsyncFetcher
 
     fragments: list[JSFragment] = []
-    async with httpx.AsyncClient(
+    async with AsyncFetcher(
         timeout=15.0,
-        follow_redirects=True,
-        headers={"User-Agent": DEFAULT_UA},
+        extra_headers={"User-Agent": DEFAULT_UA},
     ) as client:
         for url in scripts[:10]:
             if not is_safe_script_url(url, allowed_domains):
                 continue
             try:
-                resp = await client.get(url)
-                if not is_safe_script_url(str(resp.url), allowed_domains):
+                resp = await client.get(url, max_bytes=max_bytes)
+                if not is_safe_script_url(resp.url, allowed_domains):
                     continue
-                if resp.status_code != 200 or not resp.text:
+                if resp.status != 200 or not resp.text:
                     continue
+                # 主 fetcher 已在流式读取时限额；此复核兼容自定义 fetcher。
                 if len(resp.content) > max_bytes:
                     continue
                 text = resp.text

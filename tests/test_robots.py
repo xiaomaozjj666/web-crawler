@@ -166,7 +166,7 @@ def test_crawl_delay_large_value() -> None:
 
 
 def test_crawl_delay_fetch_failure_returns_none() -> None:
-    """robots.txt 拉取失败按空规则解析：无 Crawl-delay 要求。"""
+    """robots.txt 拉取失败安全拒绝：无可用 Crawl-delay 声明。"""
     fetch, calls = _failing_fetch()
     policy = RobotsPolicy()
     assert policy.crawl_delay(f"{HOST_A}/x", fetch) is None
@@ -300,19 +300,19 @@ def test_allowed_other_ua_unaffected_by_specific_group() -> None:
     assert policy.allowed(f"{HOST_A}/private/x", fetch) is True
 
 
-def test_allowed_fetch_failure_treated_as_allowed() -> None:
-    """拉取失败保守视为允许（不让瞬时故障拦截爬取）。"""
+def test_allowed_fetch_failure_fails_closed() -> None:
+    """拉取失败安全拒绝，不能把网络或防护失败降级为放行。"""
     fetch, _ = _failing_fetch()
     policy = RobotsPolicy()
-    assert policy.allowed(f"{HOST_A}/private", fetch) is True
+    assert policy.allowed(f"{HOST_A}/private", fetch) is False
 
 
 def test_allowed_fetch_failure_cached_single_call() -> None:
-    """失败判定被缓存：同 host 两次查询只外呼一次。"""
+    """失败拒绝判定被缓存：同 host 两次查询只外呼一次。"""
     fetch, calls = _failing_fetch()
     policy = RobotsPolicy()
-    assert policy.allowed(f"{HOST_A}/a", fetch) is True
-    assert policy.allowed(f"{HOST_A}/b", fetch) is True
+    assert policy.allowed(f"{HOST_A}/a", fetch) is False
+    assert policy.allowed(f"{HOST_A}/b", fetch) is False
     assert len(calls) == 1
 
 

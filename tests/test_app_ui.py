@@ -2260,7 +2260,21 @@ class TestDnsRebindingGuard:
 
 
 class TestHostHeaderAllowedUnit:
-    """_host_header_allowed 纯函数分支覆盖（含 --allow-remote 远程绑定取舍）。"""
+    """_host_header_allowed 纯函数分支覆盖（含严格远程 Host 白名单）。"""
+
+    def test_docker_ui_is_loopback_only_by_default(self) -> None:
+        """镜像默认不得公开无鉴权控制面；Compose 也只发布到宿主机回环。"""
+        root = Path(__file__).resolve().parents[1]
+        docker_cmd = next(
+            line
+            for line in (root / "Dockerfile").read_text(encoding="utf-8").splitlines()
+            if line.startswith("CMD ")
+        )
+        assert '"--host", "127.0.0.1"' in docker_cmd
+        assert "--allow-remote" not in docker_cmd
+        compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+        assert '"127.0.0.1:8765:8765"' in compose
+        assert '\n      - "8765:8765"' not in compose
 
     def test_loopback_whitelist(self) -> None:
         """回环绑定白名单：127.0.0.1 / localhost / [::1] 均放行。"""
@@ -2275,12 +2289,13 @@ class TestHostHeaderAllowedUnit:
         """rebinding 域名（端口一致）在回环绑定下被拒。"""
         assert _ui_http._host_header_allowed("attacker.com:8765", "127.0.0.1", 8765) is False
 
-    def test_remote_bind_allows_arbitrary_hostname(self) -> None:
-        """远程绑定：任意主机名（IP/域名/映射名）端口匹配即放行（可用性取舍）。"""
-        assert _ui_http._host_header_allowed("192.168.1.5:8765", "0.0.0.0", 8765) is True
-        assert _ui_http._host_header_allowed("nas.lan:8765", "0.0.0.0", 8765) is True
-        # Docker 宿主机 localhost 映射访问容器内 0.0.0.0 服务的常见形态
+    def test_remote_bind_keeps_strict_host_whitelist(self) -> None:
+        """远程绑定不放开 Host：任意域名被拒，仅具体绑定地址与回环名可用。"""
+        assert _ui_http._host_header_allowed("attacker.com:8765", "0.0.0.0", 8765) is False
+        assert _ui_http._host_header_allowed("nas.lan:8765", "0.0.0.0", 8765) is False
         assert _ui_http._host_header_allowed("localhost:8765", "0.0.0.0", 8765) is True
+        assert _ui_http._host_header_allowed("192.168.1.5:8765", "192.168.1.5", 8765) is True
+        assert _ui_http._host_header_allowed("192.168.1.6:8765", "192.168.1.5", 8765) is False
 
     def test_remote_bind_rejects_malformed(self) -> None:
         """远程绑定下仍拒绝：空 Host / userinfo 混淆 / 端口不匹配 / 畸形字符。"""
