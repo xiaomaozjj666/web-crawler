@@ -36,13 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ws/wss 同样过门禁：与已放行文档同 host 的直接放行，跨 host 按 host 缓存
   判定结果后拦截；`data:`/`blob:`/`about:` 等内联 scheme 不判定，`file:`
   等一律 abort。拦截记入 `blocked_resources`（不拖垮整次任务）。
-- - **`--download-linked-data`**：把 `<a href>` 指向的数据文件（csv/tsv/json/
+- **`--download-linked-data`**：把 `<a href>` 指向的数据文件（csv/tsv/json/
   jsonl/xlsx/xls/parquet/sqlite/db）作为可下载资源；默认关闭，避免把普通链接
   批量下载。UI 同步新增开关，配置保存/加载与入库白名单补齐。用于打通
   「爬虫抓数据 → 数据分析」链路（已用本地 GBK CSV 做端到端验证）。
 - **离线验收性能**：目录解析与文件类型检查增加缓存（含词法包含快路径），
   201 页 / 20,200 引用的合成归档从 **31.9s 降到 1.53s（20.8×）**，判定结果不变。
-- - **离线归档静态验收（`--verify-offline`）**：从 `offline_pages/index.html`
+- **离线归档静态验收（`--verify-offline`）**：从 `offline_pages/index.html`
   出发，检查可达的 HTML / CSS / meta 资源（`og:image`、`twitter:image` 等）/
   link 预取（`prefetch`、`prerender`、`apple-touch-icon-precomposed`）/ iframe
   srcdoc / SVG / meta refresh；区分 `missing`（目标不存在）、`outside`（盘符、
@@ -52,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_report.json/md/html`、`summary.txt` 与任务详情；也可对已移动的归档单独
   复验（`--verify-offline ./crawler_output --json`）。「未生成索引」记为
   `limited`/`unverified`，不再伪造成「缺失 1 项」。
-- - **应用层 CLI 新增 `--render-js`（无头浏览器渲染路径）**：页面扫描走库级
+- **应用层 CLI 新增 `--render-js`（无头浏览器渲染路径）**：页面扫描走库级
   `DynamicFetcher`（Playwright Chromium + 导航逐跳守卫）渲染完成后再解析，
   适配 JS 单页站与拒绝纯 HTTP 的站点；渲染失败自动退回普通 HTTP 抓取并记
   warning，页面扫描独享此路径、资源下载仍走流式管线。渲染 fetcher 按线程
@@ -127,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Security] SSRF 旁路统一收口与 `max_bytes` 流式硬限额**：旧 Crawler 入口与
+  robots 抓取统一接入 `validate_url` 并改为手动逐跳重定向校验；JS 下载 / robots /
+  agent 旁路并入主 SSRF 防护；Docker 默认绑定回环并收紧 Host 校验；显式自定义
+  `max_bytes` 的无 body 请求走流式读取并在超限时中途截断（默认整包路径不变）。
 - **bench 的 `AutoThrottle.note_response` 超阈告警（advisory）**：CI 实测
   1.283 µs/op，超 1.0 µs 基线 28%。该条目是 Spider 抓取路径的限速账本反馈
   （每次下载一次），`spider/autothrottle.py` 自 49f0159 起未改动，与近期
