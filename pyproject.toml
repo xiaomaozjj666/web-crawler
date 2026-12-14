@@ -150,6 +150,11 @@ filterwarnings = [
     # 模块为 camoucore.camoufox，且上游调整 stacklevel 时可能归因到调用方；
     # 2026-12-14 Nightly e2e 实测）。
     "ignore:Camoufox is now Camoucat:FutureWarning",
+    # camoufox 0.5.11 / camoucore 0.8.1 在缺少系统 FFmpeg（libavcodec）的 Linux
+    # 容器上模拟 Windows 指纹时抛 LeakWarning（no_h264_encoder）；e2e 合成页面
+    # 不涉及 H.264 / WebCodecs 编码，属于 CI 宿主环境差异（2026-12-14 Nightly e2e 实测）。
+    # LeakWarning 继承 RuntimeWarning；不引用第三方类名避免最小依赖 CI 导入失败。
+    "ignore:This Linux host has no system FFmpeg:RuntimeWarning",
     # 最小依赖环境的 test job 故意覆盖 httpx 降级路径：此警告是设计内的
     # 运行时提示（用户装齐依赖后不会出现），不是测试要抓的缺陷。
     # 注意不加模块限定：警告以 stacklevel=2 抛出，来源模块是调用方
