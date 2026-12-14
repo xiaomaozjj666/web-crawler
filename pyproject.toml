@@ -144,6 +144,12 @@ filterwarnings = [
     # camoufox extra，按类名写会让 pytest 在解析 filterwarnings 时 import 失败
     # （2026-11-19 CI 实测 ModuleNotFoundError）。
     "ignore:Canvas and WebGL readback return random data",
+    # camoufox 0.5.11+ 更名为 camoucat，导入时由 camoucore.camoufox 通过
+    # alias(..., stacklevel=2) 抛出 FutureWarning；过渡期内 camoufox 名称仍兼容。
+    # 精确匹配消息前缀与 FutureWarning 类别，不把模块写死为 camoufox（实际来源
+    # 模块为 camoucore.camoufox，且上游调整 stacklevel 时可能归因到调用方；
+    # 2026-12-14 Nightly e2e 实测）。
+    "ignore:Camoufox is now Camoucat:FutureWarning",
     # 最小依赖环境的 test job 故意覆盖 httpx 降级路径：此警告是设计内的
     # 运行时提示（用户装齐依赖后不会出现），不是测试要抓的缺陷。
     # 注意不加模块限定：警告以 stacklevel=2 抛出，来源模块是调用方

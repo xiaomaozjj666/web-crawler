@@ -3,40 +3,33 @@
 Scrapling 风格架构：核心解析器与自适应引擎只依赖 Python 标准库加
 ``lxml``/``cssselect``（必装项）。重型能力（TLS 指纹隐身抓取、JavaScript
 渲染）由可选的第三方包支撑，缺失时优雅降级。
+
+探测采用 :func:`importlib.util.find_spec` 仅检查顶层包是否存在，不在导入
+``compat`` 时急切加载 ``curl_cffi`` / ``playwright`` / ``camoufox`` 等重型
+依赖，确保 ``from web_crawler import Fetcher`` 保持轻量且不触发未用后端的
+导入期副作用。
 """
 
 from __future__ import annotations
 
-try:
-    import curl_cffi  # noqa: F401
-    from curl_cffi import requests as _curl_requests  # noqa: F401
+import importlib.util
+import sys
 
-    HAS_CURL_CFFI = True
-except ImportError:  # pragma: no cover - 仅在未安装 curl_cffi 时执行
-    HAS_CURL_CFFI = False
 
-try:
-    import playwright  # noqa: F401
-    from playwright.async_api import async_playwright  # noqa: F401
+def _has_package(name: str) -> bool:
+    """无副作用探测顶层包 ``name`` 是否可导入（不执行包初始化代码）。"""
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
-    HAS_PLAYWRIGHT = True
-except ImportError:  # pragma: no cover - 仅在未安装 playwright 时执行
-    HAS_PLAYWRIGHT = False
 
-try:
-    import httpx  # noqa: F401
-
-    HAS_HTTPX = True
-except ImportError:  # pragma: no cover
-    HAS_HTTPX = False
-
-try:
-    import camoufox  # noqa: F401
-    from camoufox.sync_api import Camoufox  # noqa: F401
-
-    HAS_CAMOUFOX = True
-except ImportError:  # pragma: no cover - 仅在未安装 camoufox 时执行
-    HAS_CAMOUFOX = False
+HAS_CURL_CFFI: bool = _has_package("curl_cffi")
+HAS_PLAYWRIGHT: bool = _has_package("playwright")
+HAS_HTTPX: bool = _has_package("httpx")
+HAS_CAMOUFOX: bool = _has_package("camoufox")
 
 
 def require_curl_cffi() -> None:

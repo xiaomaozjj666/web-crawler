@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 
 import pytest
@@ -104,3 +105,21 @@ def test_version_is_string() -> None:
 
     assert isinstance(web_crawler.__version__, str)
     assert len(web_crawler.__version__) > 0
+
+
+def test_importing_http_fetchers_does_not_load_browser_backends() -> None:
+    """``from web_crawler import AsyncFetcher, Fetcher`` 不应触发浏览器依赖导入。"""
+    code = (
+        "import sys\n"
+        "from web_crawler import AsyncFetcher, Fetcher\n"
+        "loaded = [m for m in ('playwright', 'camoufox') if m in sys.modules]\n"
+        "assert not loaded, f'browser deps loaded on HTTP fetcher import: {loaded}'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
