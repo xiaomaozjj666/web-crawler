@@ -53,6 +53,7 @@
 - **原子写保证**：写入走「同目录临时文件 + `os.replace` 原子替换」（Windows / Linux 均原子），临时文件名附加 pid 与线程 id——并发写同一 key 互不踩踏、last-write-wins；读取方不会见到半成品文件，「先 body 后 meta」的落盘顺序保证 meta 存在即 body 已完整落盘。
 - **命名隔离**：`purge()` 只删除匹配 `^[0-9a-f]{64}\.(meta\.json|body)$` 的自有命名文件（SHA-256 缓存键 + 固定后缀），不误删用户存放在缓存目录里的其他内容。
 - **损坏条目自愈**：meta JSON 解析失败、版本不符、body 缺失、截断流或尾随垃圾的 zlib 流一律按未命中处理并就地清理，避免后续请求反复读到坏数据。
+- **认证与隐私响应隔离（默认安全）**：携带认证/凭据请求头（`Authorization` / `Proxy-Authorization` / `Cookie` / `X-API-Key` / `X-Auth-Token` / `X-Access-Token`，大小写不敏感，含 `fetcher.extra_headers`）、URL userinfo 或 `auth`/`cookies` 的请求默认**既不读也不写**缓存；含 `Cache-Control: no-store` 或 `private` 的响应默认不落盘。需要按身份分桶缓存认证响应时，可显式开启 `cache_authenticated=True`、`cache_scope` 或 `vary_headers`，缓存键采用域分离 + 长度前缀 SHA-256 与公开条目及其他身份严格隔离，且凭据明文永不落盘至 `.meta.json`。
 - **写侧边界**：默认仅缓存 2xx（`cache_4xx` 可选纳入 4xx），5xx 永不缓存——错误响应不会在 TTL 内被反复回放。
 - **残余边界（如实声明）**：meta 为未签名 JSON，投毒者可构造字段全部合法的 meta（新鲜 `stored_at`、正确 `version`）绕过 TTL 与版本检查，`status` / `headers` 亦随之可被伪造；但 body 解压上限独立于 meta 生效，投毒的 body 仍被钳制在 `max_body_size` 以内。
 - 共享缓存目录或备份来源不可信时，请勿对该目录启用离线回放（`offline` 模式未命中直接抛 `IgnoreRequest`，不会有网络请求兜底核对真实性）。

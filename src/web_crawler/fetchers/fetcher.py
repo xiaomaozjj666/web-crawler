@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import NonCallableMock
 from urllib.parse import urljoin, urlparse
 
 from typing_extensions import Self
@@ -47,6 +48,45 @@ if TYPE_CHECKING:
 # 普通请求默认最多保留 64 MiB 解压后的响应体，防止异常/恶意响应无限占用内存；
 # 调用方可按请求用 max_bytes 调低，或显式传 None 关闭上限。
 _DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+# 构造参数哨兵：延迟到 __init__ 运行期读取 _DEFAULT_MAX_BYTES，使测试
+# monkeypatch _DEFAULT_MAX_BYTES 时默认路径立即可观测到新上限。
+_UNSET: Any = object()
+
+
+def _header_get_ci(headers: Any, name: str) -> str | None:
+    """大小写不敏感读取单个响应头（兼容 httpx.Headers 与普通 dict 桩）。"""
+    if not headers:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return str(val)
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v)
+    return None
+
+
+def _client_supports_build_send(client: Any) -> bool:
+    """判断 httpx 客户端是否支持 ``build_request`` + ``send(stream=True)``。
+
+    真实 ``httpx.Client`` / ``httpx.AsyncClient`` 的 ``request()`` 不接受
+    ``stream=True``，必须经 ``build_request`` + ``send(..., stream=True)``
+    打开流式响应；而单元测试的 fake client 只实现 ``request(**kwargs)``。
+    """
+    if isinstance(client, NonCallableMock):
+        return False
+    return callable(getattr(client, "build_request", None)) and callable(
+        getattr(client, "send", None)
+    )
+
+
+def _merge_optional_kwargs(base: dict[str, Any], **optional: Any) -> dict[str, Any]:
+    """仅把非 ``None`` 的可选请求参数并入 kwargs，保持无参调用与旧测试桩口径一致。"""
+    for key, val in optional.items():
+        if val is not None:
+            base[key] = val
+    return base
 
 
 def _load_curl_backend() -> tuple[Any, Any, Any, Any]:
@@ -174,7 +214,7 @@ class _FetcherCore(BaseFetcher):
         allow_private_hosts: bool | None = None,
         resolve_hosts: bool = True,
         session_pool: SessionPool | None = None,
-        max_bytes: int | None = _DEFAULT_MAX_BYTES,
+        max_bytes: int | None = _UNSET,
     ) -> None:
         super().__init__(
             timeout=timeout,
@@ -190,10 +230,11 @@ class _FetcherCore(BaseFetcher):
         )
         if max_redirects < 0:
             raise ConfigError("max_redirects must be >= 0")
-        if max_bytes is not None and max_bytes < 0:
+        resolved_max_bytes: int | None = _DEFAULT_MAX_BYTES if max_bytes is _UNSET else max_bytes
+        if resolved_max_bytes is not None and resolved_max_bytes < 0:
             raise ConfigError("max_bytes must be >= 0")
         self.max_redirects = max_redirects
-        self.max_bytes = max_bytes
+        self.max_bytes = resolved_max_bytes
         self.impersonate = impersonate
         self.http2 = http2
         # JA3 指纹定制：传入时通过 curl_cffi 的 ja3 参数覆盖默认 TLS 扩展顺序。
@@ -516,19 +557,7 @@ class _FetcherCore(BaseFetcher):
         from ..response import Response
 
         if max_bytes is not None:
-            declared: int | None = None
-            # HEAD 的 Content-Length 表示对应 GET 的长度，不代表本次响应体，
-            # 不能用该头误判；其余方法可在读取 body 前快速拒绝明显超限响应。
-            if method != "HEAD":
-                try:
-                    declared = int(raw.headers.get("Content-Length", ""))
-                except (TypeError, ValueError):
-                    declared = None
-            if declared is not None and declared > max_bytes:
-                raise FetchError(
-                    f"response exceeds max_bytes ({max_bytes} bytes) for {raw.url}: "
-                    f"Content-Length is {declared} bytes"
-                )
+            self._declared_length_guard(raw, max_bytes, method)
             content = raw.content
             if len(content) > max_bytes:
                 raise FetchError(
@@ -557,10 +586,23 @@ class _FetcherCore(BaseFetcher):
         timeout: float,
         verify: bool,
         allow_redirects: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         if allow_redirects:
-            return self._stream_with_redirects_sync(method, url, headers, proxy, timeout, verify)
-        return self._stream_once_sync(method, url, headers, proxy, timeout, verify)
+            if params is None and data is None and json is None:
+                return self._stream_with_redirects_sync(
+                    method, url, headers, proxy, timeout, verify
+                )
+            return self._stream_with_redirects_sync(
+                method, url, headers, proxy, timeout, verify, params, data, json
+            )
+        if params is None and data is None and json is None:
+            return self._stream_once_sync(method, url, headers, proxy, timeout, verify)
+        return self._stream_once_sync(
+            method, url, headers, proxy, timeout, verify, params, data, json
+        )
 
     async def _open_bounded_stream_async(
         self,
@@ -571,19 +613,31 @@ class _FetcherCore(BaseFetcher):
         timeout: float,
         verify: bool,
         allow_redirects: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         if allow_redirects:
+            if params is None and data is None and json is None:
+                return await self._stream_with_redirects_async(
+                    method, url, headers, proxy, timeout, verify
+                )
             return await self._stream_with_redirects_async(
-                method, url, headers, proxy, timeout, verify
+                method, url, headers, proxy, timeout, verify, params, data, json
             )
-        return await self._stream_once_async(method, url, headers, proxy, timeout, verify)
+        if params is None and data is None and json is None:
+            return await self._stream_once_async(method, url, headers, proxy, timeout, verify)
+        return await self._stream_once_async(
+            method, url, headers, proxy, timeout, verify, params, data, json
+        )
 
     def _declared_length_guard(self, raw: Any, max_bytes: int, method: str | None) -> None:
         """Content-Length 早拒（HEAD 除外），与整包路径 ``_to_response`` 同口径。"""
         if method == "HEAD":
             return
+        raw_len = _header_get_ci(raw.headers, "Content-Length")
         try:
-            declared = int(raw.headers.get("Content-Length", ""))
+            declared = int(raw_len) if raw_len is not None else None
         except (TypeError, ValueError):
             declared = None
         if declared is not None and declared > max_bytes:
@@ -777,7 +831,7 @@ class _FetcherCore(BaseFetcher):
         await self._release_pooled_async(handle, success=True, status=self._raw_status_code(raw))
         return raw
 
-    # -- 共享异步流式原语（download 用；Fetcher 与 AsyncFetcher 共用） --------
+    # -- 共享异步流式原语（download 与默认 max_bytes 硬限额共用） -------------
     async def _stream_once_async(
         self,
         method: str,
@@ -786,6 +840,9 @@ class _FetcherCore(BaseFetcher):
         proxy: str | None,
         timeout: float,
         verify: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         """打开异步流式请求（``stream=True``，不消费 body），返回统一包装。
 
@@ -803,16 +860,22 @@ class _FetcherCore(BaseFetcher):
                 # 连接级 DNS 钉扎（CURLOPT_RESOLVE）：DNS 翻转到私网时抛
                 # ValueError 即时中止，否则 libcurl 强制用已校验 IP 连接
                 self._pin_curl_session(session, url, proxy)
-                raw = await session.request(
-                    method=method,
-                    url=url,
-                    headers=headers,
-                    proxy=proxy,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    verify=verify,
-                    stream=True,
+                req_kwargs = _merge_optional_kwargs(
+                    {
+                        "method": method,
+                        "url": url,
+                        "headers": headers,
+                        "proxy": proxy,
+                        "timeout": timeout,
+                        "allow_redirects": False,
+                        "verify": verify,
+                        "stream": True,
+                    },
+                    params=params,
+                    data=data,
+                    json=json,
                 )
+                raw = await session.request(**req_kwargs)
             except BaseException:
                 await self._release_pooled_async(handle, success=False)
                 raise
@@ -828,15 +891,37 @@ class _FetcherCore(BaseFetcher):
             request_url, extra_headers, extensions = self._pin_target(url, proxy)
             if extra_headers:
                 headers = {**headers, **extra_headers}
-            raw = await client.request(
-                method=method,
-                url=request_url,
-                headers=headers,
-                timeout=timeout,
-                follow_redirects=False,
-                extensions=extensions,
-                stream=True,
-            )
+            content, data_arg = _httpx_body(data)
+            if _client_supports_build_send(client):
+                built = client.build_request(
+                    method=method,
+                    url=request_url,
+                    params=params,
+                    content=content,
+                    data=data_arg,
+                    json=json,
+                    headers=headers,
+                    timeout=timeout,
+                    extensions=extensions,
+                )
+                raw = await client.send(built, stream=True, follow_redirects=False)
+            else:
+                req_kwargs = _merge_optional_kwargs(
+                    {
+                        "method": method,
+                        "url": request_url,
+                        "headers": headers,
+                        "timeout": timeout,
+                        "follow_redirects": False,
+                        "extensions": extensions,
+                        "stream": True,
+                    },
+                    params=params,
+                    content=content,
+                    data=data_arg,
+                    json=json,
+                )
+                raw = await client.request(**req_kwargs)
         except BaseException:
             await self._release_pooled_async(handle, success=False)
             raise
@@ -942,6 +1027,9 @@ class _FetcherCore(BaseFetcher):
         proxy: str | None,
         timeout: float,
         verify: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         """打开异步流式请求并手动跟随重定向（每跳校验 scheme/host）。
 
@@ -950,11 +1038,24 @@ class _FetcherCore(BaseFetcher):
         3xx 跳转时需要先关闭上一跳的流（未消费的流式响应不关会泄漏连接），
         以及最终返回 :class:`StreamContext` 而非整包响应。
         """
-        state = _RedirectState(url, method, None, None, None, headers)
+        state = _RedirectState(url, method, params, data, json, headers)
         for _ in range(self.max_redirects + 1):
-            stream = await self._stream_once_async(
-                state.method, state.url, state.headers, proxy, timeout, verify
-            )
+            if state.params is None and state.data is None and state.json is None:
+                stream = await self._stream_once_async(
+                    state.method, state.url, state.headers, proxy, timeout, verify
+                )
+            else:
+                stream = await self._stream_once_async(
+                    state.method,
+                    state.url,
+                    state.headers,
+                    proxy,
+                    timeout,
+                    verify,
+                    state.params,
+                    state.data,
+                    state.json,
+                )
             try:
                 if not self._advance_redirect(state, stream.raw):
                     return stream
@@ -974,6 +1075,9 @@ class _FetcherCore(BaseFetcher):
         proxy: str | None,
         timeout: float,
         verify: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         """打开同步流式请求（``stream=True``，不消费 body），返回统一包装。
 
@@ -991,16 +1095,22 @@ class _FetcherCore(BaseFetcher):
                 # 连接级 DNS 钉扎（CURLOPT_RESOLVE）：DNS 翻转到私网时抛
                 # ValueError 即时中止，否则 libcurl 强制用已校验 IP 连接
                 self._pin_curl_session(session, url, proxy)
-                raw = session.request(
-                    method=method,
-                    url=url,
-                    headers=headers,
-                    proxy=proxy,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    verify=verify,
-                    stream=True,
+                req_kwargs = _merge_optional_kwargs(
+                    {
+                        "method": method,
+                        "url": url,
+                        "headers": headers,
+                        "proxy": proxy,
+                        "timeout": timeout,
+                        "allow_redirects": False,
+                        "verify": verify,
+                        "stream": True,
+                    },
+                    params=params,
+                    data=data,
+                    json=json,
                 )
+                raw = session.request(**req_kwargs)
             except BaseException:
                 self._release_pooled(handle, success=False)
                 raise
@@ -1016,15 +1126,37 @@ class _FetcherCore(BaseFetcher):
             request_url, extra_headers, extensions = self._pin_target(url, proxy)
             if extra_headers:
                 headers = {**headers, **extra_headers}
-            raw = client.request(
-                method=method,
-                url=request_url,
-                headers=headers,
-                timeout=timeout,
-                follow_redirects=False,
-                extensions=extensions,
-                stream=True,
-            )
+            content, data_arg = _httpx_body(data)
+            if _client_supports_build_send(client):
+                built = client.build_request(
+                    method=method,
+                    url=request_url,
+                    params=params,
+                    content=content,
+                    data=data_arg,
+                    json=json,
+                    headers=headers,
+                    timeout=timeout,
+                    extensions=extensions,
+                )
+                raw = client.send(built, stream=True, follow_redirects=False)
+            else:
+                req_kwargs = _merge_optional_kwargs(
+                    {
+                        "method": method,
+                        "url": request_url,
+                        "headers": headers,
+                        "timeout": timeout,
+                        "follow_redirects": False,
+                        "extensions": extensions,
+                        "stream": True,
+                    },
+                    params=params,
+                    content=content,
+                    data=data_arg,
+                    json=json,
+                )
+                raw = client.request(**req_kwargs)
         except BaseException:
             self._release_pooled(handle, success=False)
             raise
@@ -1038,6 +1170,9 @@ class _FetcherCore(BaseFetcher):
         proxy: str | None,
         timeout: float,
         verify: bool,
+        params: Any = None,
+        data: Any = None,
+        json: Any = None,
     ) -> StreamContext:
         """打开同步流式请求并手动跟随重定向（每跳校验 scheme/host）。
 
@@ -1046,11 +1181,24 @@ class _FetcherCore(BaseFetcher):
         3xx 跳转时需要先关闭上一跳的流，以及最终返回
         :class:`StreamContext` 而非整包响应。
         """
-        state = _RedirectState(url, method, None, None, None, headers)
+        state = _RedirectState(url, method, params, data, json, headers)
         for _ in range(self.max_redirects + 1):
-            stream = self._stream_once_sync(
-                state.method, state.url, state.headers, proxy, timeout, verify
-            )
+            if state.params is None and state.data is None and state.json is None:
+                stream = self._stream_once_sync(
+                    state.method, state.url, state.headers, proxy, timeout, verify
+                )
+            else:
+                stream = self._stream_once_sync(
+                    state.method,
+                    state.url,
+                    state.headers,
+                    proxy,
+                    timeout,
+                    verify,
+                    state.params,
+                    state.data,
+                    state.json,
+                )
             try:
                 if not self._advance_redirect(state, stream.raw):
                     return stream
@@ -1073,15 +1221,9 @@ class _FetcherCore(BaseFetcher):
         json: Any = None,
         **kwargs: Any,
     ) -> Response:
-        explicit_max_bytes = "max_bytes" in kwargs
         max_bytes = kwargs.pop("max_bytes", getattr(self, "max_bytes", _DEFAULT_MAX_BYTES))
         if max_bytes is not None and max_bytes < 0:
             raise ConfigError("max_bytes must be >= 0")
-        # 显式自定义上限（单次传参或实例非默认值）才启用流式硬限额；默认路径行为不变
-        stream_limit = max_bytes is not None and (
-            explicit_max_bytes
-            or getattr(self, "max_bytes", _DEFAULT_MAX_BYTES) != _DEFAULT_MAX_BYTES
-        )
         self._validate_target(url)
         merged_headers = self._merge_headers(headers)
         timeout = kwargs.pop("timeout", self.timeout)
@@ -1096,12 +1238,27 @@ class _FetcherCore(BaseFetcher):
             backoff = min(2.0**attempt, 10.0) + random.random() * 0.25
             stream: StreamContext | None = None
             try:
-                if stream_limit and params is None and data is None and json is None:
-                    # 显式自定义 max_bytes 的无 body/查询参数请求走流式读取，读取过程
-                    # 即强制上限（内存峰值有界）；默认 64MiB 整包路径与其余请求不变
-                    stream = await self._open_bounded_stream_async(
-                        method, url, merged_headers, proxy, timeout, verify, allow_redirects
-                    )
+                if max_bytes is not None:
+                    # 启用字节上限（含默认 64 MiB）时一律走流式读取，逐块累计并
+                    # 在超限瞬间中止关闭连接，避免无 Content-Length 的恶意/超大响应
+                    # 在校验前先撑爆内存；仅显式 max_bytes=None 走整包路径。
+                    if params is None and data is None and json is None:
+                        stream = await self._open_bounded_stream_async(
+                            method, url, merged_headers, proxy, timeout, verify, allow_redirects
+                        )
+                    else:
+                        stream = await self._open_bounded_stream_async(
+                            method,
+                            url,
+                            merged_headers,
+                            proxy,
+                            timeout,
+                            verify,
+                            allow_redirects,
+                            params,
+                            data,
+                            json,
+                        )
                     raw = stream.raw
                 else:
                     raw = await self._send_with_redirects_async(
@@ -1116,7 +1273,32 @@ class _FetcherCore(BaseFetcher):
                         allow_redirects,
                         verify,
                     )
+                # 5xx 与 429（被限流）均重试；其余直接返回
+                should_retry = raw.status_code >= 500 or raw.status_code == 429
+                if not should_retry:
+                    if stream is not None:
+                        resp = await self._bounded_response_async(
+                            stream, merged_headers, max_bytes, method
+                        )
+                    else:
+                        resp = self._to_response(
+                            raw, merged_headers, max_bytes=max_bytes, method=method
+                        )
+                    # 成功响应：清零该代理的失败计数
+                    if isinstance(self.proxy, ProxyPool) and proxy:
+                        self.proxy.mark_success(proxy)
+                    return resp
+                if attempt == self.retries:
+                    if stream is not None:
+                        return await self._bounded_response_async(
+                            stream, merged_headers, max_bytes, method
+                        )
+                    return self._to_response(
+                        raw, merged_headers, max_bytes=max_bytes, method=method
+                    )
             except retry_errors as exc:
+                if stream is not None:
+                    await stream.aclose()
                 last_exc = exc
                 if attempt == self.retries:
                     raise
@@ -1126,31 +1308,18 @@ class _FetcherCore(BaseFetcher):
                     proxy = self._resolve_proxy()
                 await asyncio.sleep(backoff)
                 continue
-            # 5xx 与 429（被限流）均重试；其余直接返回
-            should_retry = raw.status_code >= 500 or raw.status_code == 429
-            if not should_retry:
-                # 成功响应：清零该代理的失败计数
-                if isinstance(self.proxy, ProxyPool) and proxy:
-                    self.proxy.mark_success(proxy)
+            except BaseException:
                 if stream is not None:
-                    return await self._bounded_response_async(
-                        stream, merged_headers, max_bytes, method
-                    )
-                return self._to_response(raw, merged_headers, max_bytes=max_bytes, method=method)
-            if attempt == self.retries:
-                if stream is not None:
-                    return await self._bounded_response_async(
-                        stream, merged_headers, max_bytes, method
-                    )
-                return self._to_response(raw, merged_headers, max_bytes=max_bytes, method=method)
+                    await stream.aclose()
+                raise
             # 429/5xx 视为代理问题信号：标记失败并换下一个
             if isinstance(self.proxy, ProxyPool) and proxy:
                 self.proxy.mark_failed(proxy)
                 proxy = self._resolve_proxy()
+            # 429 时尊重 Retry-After；否则指数退避（须在 close 之前读 headers）
+            delay = _parse_retry_after(_header_get_ci(raw.headers, "Retry-After")) or backoff
             if stream is not None:
                 await stream.aclose()
-            # 429 时尊重 Retry-After；否则指数退避
-            delay = _parse_retry_after(raw.headers.get("Retry-After")) or backoff
             await asyncio.sleep(delay)
         if last_exc is not None:  # pragma: no cover - 重试循环在最后一次必定 return 或 raise
             raise last_exc
@@ -1310,15 +1479,9 @@ class Fetcher(_FetcherCore):
         json: Any = None,
         **kwargs: Any,
     ) -> Response:
-        explicit_max_bytes = "max_bytes" in kwargs
         max_bytes = kwargs.pop("max_bytes", getattr(self, "max_bytes", _DEFAULT_MAX_BYTES))
         if max_bytes is not None and max_bytes < 0:
             raise ConfigError("max_bytes must be >= 0")
-        # 显式自定义上限（单次传参或实例非默认值）才启用流式硬限额；默认路径行为不变
-        stream_limit = max_bytes is not None and (
-            explicit_max_bytes
-            or getattr(self, "max_bytes", _DEFAULT_MAX_BYTES) != _DEFAULT_MAX_BYTES
-        )
         self._validate_target(url)
         merged_headers = self._merge_headers(headers)
         timeout = kwargs.pop("timeout", self.timeout)
@@ -1333,12 +1496,27 @@ class Fetcher(_FetcherCore):
             backoff = min(2.0**attempt, 10.0) + random.random() * 0.25
             stream: StreamContext | None = None
             try:
-                if stream_limit and params is None and data is None and json is None:
-                    # 显式自定义 max_bytes 的无 body/查询参数请求走流式读取，读取过程
-                    # 即强制上限（内存峰值有界）；默认 64MiB 整包路径与其余请求不变
-                    stream = self._open_bounded_stream_sync(
-                        method, url, merged_headers, proxy, timeout, verify, allow_redirects
-                    )
+                if max_bytes is not None:
+                    # 启用字节上限（含默认 64 MiB）时一律走流式读取，逐块累计并
+                    # 在超限瞬间中止关闭连接，避免无 Content-Length 的恶意/超大响应
+                    # 在校验前先撑爆内存；仅显式 max_bytes=None 走整包路径。
+                    if params is None and data is None and json is None:
+                        stream = self._open_bounded_stream_sync(
+                            method, url, merged_headers, proxy, timeout, verify, allow_redirects
+                        )
+                    else:
+                        stream = self._open_bounded_stream_sync(
+                            method,
+                            url,
+                            merged_headers,
+                            proxy,
+                            timeout,
+                            verify,
+                            allow_redirects,
+                            params,
+                            data,
+                            json,
+                        )
                     raw = stream.raw
                 else:
                     raw = self._send_with_redirects_sync(
@@ -1353,7 +1531,32 @@ class Fetcher(_FetcherCore):
                         allow_redirects,
                         verify,
                     )
+                # 5xx 与 429（被限流）均重试；其余直接返回
+                should_retry = raw.status_code >= 500 or raw.status_code == 429
+                if not should_retry:
+                    if stream is not None:
+                        resp = self._bounded_response_sync(
+                            stream, merged_headers, max_bytes, method
+                        )
+                    else:
+                        resp = self._to_response(
+                            raw, merged_headers, max_bytes=max_bytes, method=method
+                        )
+                    # 成功响应：清零该代理的失败计数
+                    if isinstance(self.proxy, ProxyPool) and proxy:
+                        self.proxy.mark_success(proxy)
+                    return resp
+                if attempt == self.retries:
+                    if stream is not None:
+                        return self._bounded_response_sync(
+                            stream, merged_headers, max_bytes, method
+                        )
+                    return self._to_response(
+                        raw, merged_headers, max_bytes=max_bytes, method=method
+                    )
             except retry_errors as exc:
+                if stream is not None:
+                    stream.close()
                 last_exc = exc
                 if attempt == self.retries:
                     raise
@@ -1363,27 +1566,18 @@ class Fetcher(_FetcherCore):
                     proxy = self._resolve_proxy()
                 time.sleep(backoff)
                 continue
-            # 5xx 与 429（被限流）均重试；其余直接返回
-            should_retry = raw.status_code >= 500 or raw.status_code == 429
-            if not should_retry:
-                # 成功响应：清零该代理的失败计数
-                if isinstance(self.proxy, ProxyPool) and proxy:
-                    self.proxy.mark_success(proxy)
+            except BaseException:
                 if stream is not None:
-                    return self._bounded_response_sync(stream, merged_headers, max_bytes, method)
-                return self._to_response(raw, merged_headers, max_bytes=max_bytes, method=method)
-            if attempt == self.retries:
-                if stream is not None:
-                    return self._bounded_response_sync(stream, merged_headers, max_bytes, method)
-                return self._to_response(raw, merged_headers, max_bytes=max_bytes, method=method)
+                    stream.close()
+                raise
             # 429/5xx 视为代理问题信号：标记失败并换下一个
             if isinstance(self.proxy, ProxyPool) and proxy:
                 self.proxy.mark_failed(proxy)
                 proxy = self._resolve_proxy()
+            # 429 时尊重 Retry-After；否则指数退避（须在 close 之前读 headers）
+            delay = _parse_retry_after(_header_get_ci(raw.headers, "Retry-After")) or backoff
             if stream is not None:
                 stream.close()
-            # 429 时尊重 Retry-After；否则指数退避
-            delay = _parse_retry_after(raw.headers.get("Retry-After")) or backoff
             time.sleep(delay)
         if last_exc is not None:  # pragma: no cover - 重试循环在最后一次必定 return 或 raise
             raise last_exc

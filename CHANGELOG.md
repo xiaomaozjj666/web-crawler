@@ -127,6 +127,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Security] 认证安全磁盘缓存隔离与默认路径流式 `max_bytes` 硬限额**：
+  `CacheMiddleware` 对携带认证/凭据头（`Authorization` / `Proxy-Authorization` /
+  `Cookie` / `X-API-Key` / `X-Auth-Token` / `X-Access-Token`，含
+  `fetcher.extra_headers`）、URL userinfo 或 `auth`/`cookies` 的请求默认跳过
+  缓存读写，并遵守响应 `Cache-Control: no-store` / `private` 不落盘；同时提供
+  `cache_authenticated`、`cache_scope`（实例级与 `request.meta["cache_scope"]`）
+  与 `vary_headers` 显式隔离分桶（域分离 + 长度前缀 SHA-256，凭据明文永不写入
+  `.meta.json`）。`Fetcher` / `AsyncFetcher` 的默认 64 MiB `max_bytes` 路径
+  （含携带 `params` / `data` / `json` 的请求）现统一改为流式分块读取，超限瞬间
+  中止并关闭连接（不再先读完整包再校验），并修复真实 `httpx` 流式请求路径
+  （改走 `build_request` + `send(stream=True)`）。
 - **[Security] SSRF 旁路统一收口与 `max_bytes` 流式硬限额**：旧 Crawler 入口与
   robots 抓取统一接入 `validate_url` 并改为手动逐跳重定向校验；JS 下载 / robots /
   agent 旁路并入主 SSRF 防护；Docker 默认绑定回环并收紧 Host 校验；显式自定义

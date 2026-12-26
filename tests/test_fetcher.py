@@ -2302,39 +2302,25 @@ def test_fetcher_rotates_proxy_on_connection_error(monkeypatch) -> None:
     monkeypatch.setattr(fetcher_mod, "_load_httpx_backend", lambda: fake_httpx)
     monkeypatch.setattr(fetcher_mod.time, "sleep", lambda s: None)
 
-    # 记录每次请求实际使用的代理
-    orig = fetcher_mod.Fetcher._send_once_sync
+    # 记录每次请求实际使用的代理（默认路径走 _stream_once_sync）
+    orig = fetcher_mod.Fetcher._stream_once_sync
 
     def spy(
         self: object,
         method: str,
         url: str,
-        params: object,
-        data: object,
-        json: object,
         headers: dict[str, str],
         proxy: str | None,
         timeout: float,
-        allow_redirects: bool,
         verify: bool,
+        params: object = None,
+        data: object = None,
+        json: object = None,
     ) -> object:
         used_proxies.append(proxy)
-        result = orig(
-            self,
-            method,
-            url,
-            params,
-            data,
-            json,
-            headers,
-            proxy,
-            timeout,
-            allow_redirects,
-            verify,
-        )
-        return result
+        return orig(self, method, url, headers, proxy, timeout, verify, params, data, json)
 
-    monkeypatch.setattr(fetcher_mod.Fetcher, "_send_once_sync", spy)
+    monkeypatch.setattr(fetcher_mod.Fetcher, "_stream_once_sync", spy)
 
     with pytest.warns(RuntimeWarning):
         f = Fetcher(proxy=pool, retries=2, timeout=5.0)
@@ -2377,38 +2363,24 @@ def test_fetcher_marks_proxy_failed_on_5xx(monkeypatch) -> None:
     monkeypatch.setattr(fetcher_mod, "_load_httpx_backend", lambda: fake_httpx)
     monkeypatch.setattr(fetcher_mod.time, "sleep", lambda s: None)
 
-    orig = fetcher_mod.Fetcher._send_once_sync
+    orig = fetcher_mod.Fetcher._stream_once_sync
 
     def spy(
         self: object,
         method: str,
         url: str,
-        params: object,
-        data: object,
-        json: object,
         headers: dict[str, str],
         proxy: str | None,
         timeout: float,
-        allow_redirects: bool,
         verify: bool,
+        params: object = None,
+        data: object = None,
+        json: object = None,
     ) -> object:
         used_proxies.append(proxy)
-        result = orig(
-            self,
-            method,
-            url,
-            params,
-            data,
-            json,
-            headers,
-            proxy,
-            timeout,
-            allow_redirects,
-            verify,
-        )
-        return result
+        return orig(self, method, url, headers, proxy, timeout, verify, params, data, json)
 
-    monkeypatch.setattr(fetcher_mod.Fetcher, "_send_once_sync", spy)
+    monkeypatch.setattr(fetcher_mod.Fetcher, "_stream_once_sync", spy)
 
     with pytest.warns(RuntimeWarning):
         f = Fetcher(proxy=pool, retries=2, timeout=5.0)
@@ -2638,38 +2610,25 @@ def test_async_fetcher_rotates_proxy_on_connection_error(monkeypatch) -> None:
 
     monkeypatch.setattr(fetcher_mod.asyncio, "sleep", no_sleep)
 
-    # 记录每次请求实际使用的代理
-    orig = fetcher_mod.AsyncFetcher._send_once_async
+    # 记录每次请求实际使用的代理（默认路径走 _stream_once_async）
+    orig = fetcher_mod.AsyncFetcher._stream_once_async
 
     async def spy(
         self: object,
         method: str,
         url: str,
-        params: object,
-        data: object,
-        json: object,
         headers: dict[str, str],
         proxy: str | None,
         timeout: float,
-        allow_redirects: bool,
         verify: bool,
+        params: object = None,
+        data: object = None,
+        json: object = None,
     ) -> object:
         used_proxies.append(proxy)
-        return await orig(
-            self,
-            method,
-            url,
-            params,
-            data,
-            json,
-            headers,
-            proxy,
-            timeout,
-            allow_redirects,
-            verify,
-        )
+        return await orig(self, method, url, headers, proxy, timeout, verify, params, data, json)
 
-    monkeypatch.setattr(fetcher_mod.AsyncFetcher, "_send_once_async", spy)
+    monkeypatch.setattr(fetcher_mod.AsyncFetcher, "_stream_once_async", spy)
 
     async def go() -> Response:
         with pytest.warns(RuntimeWarning):

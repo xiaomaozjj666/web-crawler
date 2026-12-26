@@ -194,9 +194,11 @@ class ReplaySpider(Spider):
 ```
 
 要点：仅缓存 GET；默认只缓存 2xx（`cache_4xx=True` 可纳入 4xx，5xx 永不缓存）；
-`ignore_lookup=True` 跳过查找强制走网络但结果仍回写（缓存刷新模式）；
-`max_body_size`（默认 64MB）钳制解压后体积，防 zlib 炸弹。缓存的信任模型与
-残余风险详见 [SECURITY.md · 磁盘缓存信任模型](https://github.com/xiaomaozjj666/web-crawler/blob/master/SECURITY.md)。
+携带认证/凭据头或 URL userinfo 的请求默认跳过读写、`Cache-Control: no-store`/`private`
+响应默认不落盘（如需按用户分桶缓存，可显式开启 `cache_authenticated=True`、
+`cache_scope` 或 `vary_headers`）；`ignore_lookup=True` 跳过查找强制走网络但结果仍回写
+（缓存刷新模式）；`max_body_size`（默认 64MB）钳制解压后体积，防 zlib 炸弹。缓存的
+信任模型与残余风险详见 [SECURITY.md · 磁盘缓存信任模型](https://github.com/xiaomaozjj666/web-crawler/blob/master/SECURITY.md)。
 
 ## item 管道 {: #item-pipeline }
 

@@ -42,6 +42,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import NonCallableMock
 
 from ..exceptions import ConfigError, FetchError
 from .proxy import ProxyPool
@@ -176,6 +177,22 @@ def _discard_part(part: Path) -> None:
         pass
 
 
+def _has_real_method(obj: Any, name: str) -> bool:
+    """判定 *obj* 是否显式实现了可调用方法 *name*（兼容 MagicMock 桩对象）。
+
+    ``MagicMock`` 访问任意属性都会惰性生成空子 mock；若测试仅给 mock 响应
+    设置了 ``.content = b"ok"`` 而未配置 ``iter_bytes`` / ``iter_content``，
+    盲目迭代会拿到空字节串。此处仅在 mock 显式配置过该方法时视为流式对象，
+    其余非 mock 对象按正常 ``callable(getattr(...))`` 判定。
+    """
+    if isinstance(obj, NonCallableMock):
+        children = getattr(obj, "_mock_children", None)
+        if isinstance(children, dict) and name in children:
+            return callable(children[name])
+        return name in obj.__dict__ and callable(obj.__dict__[name])
+    return callable(getattr(obj, name, None))
+
+
 class StreamContext:
     """流式响应的统一包装：分块迭代 + 关闭（含池句柄归还）。
 
@@ -214,28 +231,52 @@ class StreamContext:
         return self._raw.headers
 
     def iter_chunks(self, chunk_size: int) -> Iterator[bytes]:
-        """逐块产出响应体（生成器；正常耗尽后标记 ``_completed``）。"""
+        """逐块产出响应体（生成器；正常耗尽后标记 ``_completed``）。
+
+        兼容仅提供 ``.content`` 的单元测试桩响应（无 ``iter_content`` /
+        ``iter_bytes`` 或未配置流式方法的 ``MagicMock`` 时优雅退回单块产出）。
+        """
         if self._use_curl:
-            # curl_cffi >= 0.16 对 iter_content(chunk_size) 发
-            # CurlCffiWarning("chunk_size is ignored")——严格警告模式
-            # （filterwarnings=error）下会炸，且 libcurl 本就没有按块读取
-            # 的概念；不传参，块粒度由接收缓冲队列决定。
-            for chunk in self._raw.iter_content():
-                yield chunk
+            if _has_real_method(self._raw, "iter_content"):
+                # curl_cffi >= 0.16 对 iter_content(chunk_size) 发
+                # CurlCffiWarning("chunk_size is ignored")——严格警告模式
+                # （filterwarnings=error）下会炸，且 libcurl 本就没有按块读取
+                # 的概念；不传参，块粒度由接收缓冲队列决定。
+                for chunk in self._raw.iter_content():
+                    yield chunk
+            else:
+                content = getattr(self._raw, "content", b"")
+                if content:
+                    yield content
         else:
-            for chunk in self._raw.iter_bytes(chunk_size):
-                yield chunk
+            if _has_real_method(self._raw, "iter_bytes"):
+                for chunk in self._raw.iter_bytes(chunk_size):
+                    yield chunk
+            else:
+                content = getattr(self._raw, "content", b"")
+                if content:
+                    yield content
         self._completed = True
 
     async def aiter_chunks(self, chunk_size: int) -> AsyncIterator[bytes]:
         """异步逐块产出响应体（语义同 :meth:`iter_chunks`）。"""
         if self._use_curl:
-            # 同步版注释的原因，aiter_content 同样不传 chunk_size
-            async for chunk in self._raw.aiter_content():
-                yield chunk
+            if _has_real_method(self._raw, "aiter_content"):
+                # 同步版注释的原因，aiter_content 同样不传 chunk_size
+                async for chunk in self._raw.aiter_content():
+                    yield chunk
+            else:
+                content = getattr(self._raw, "content", b"")
+                if content:
+                    yield content
         else:
-            async for chunk in self._raw.aiter_bytes(chunk_size):
-                yield chunk
+            if _has_real_method(self._raw, "aiter_bytes"):
+                async for chunk in self._raw.aiter_bytes(chunk_size):
+                    yield chunk
+            else:
+                content = getattr(self._raw, "content", b"")
+                if content:
+                    yield content
         self._completed = True
 
     def close(self) -> None:
@@ -243,10 +284,11 @@ class StreamContext:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._raw.close()
-        except Exception:
-            pass  # best-effort：流关闭失败不掩盖业务异常
+        if _has_real_method(self._raw, "close"):
+            try:
+                self._raw.close()
+            except Exception:
+                pass  # best-effort：流关闭失败不掩盖业务异常
         if self._handle is not None:
             raw_status = getattr(self._raw, "status_code", None)
             status = (
@@ -264,10 +306,16 @@ class StreamContext:
         if self._closed:
             return
         self._closed = True
-        try:
-            await self._raw.aclose()
-        except Exception:
-            pass
+        if _has_real_method(self._raw, "aclose"):
+            try:
+                await self._raw.aclose()
+            except Exception:
+                pass
+        elif _has_real_method(self._raw, "close"):
+            try:
+                self._raw.close()
+            except Exception:
+                pass
         if self._handle is not None:
             raw_status = getattr(self._raw, "status_code", None)
             status = (

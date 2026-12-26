@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from web_crawler import Response, Spider
+from web_crawler.exceptions import ConfigError
 from web_crawler.spider import CacheMiddleware, IgnoreRequest, Request
 from web_crawler.spider.cache import _REPLACE_RETRIES
 
@@ -693,3 +694,417 @@ def test_atomic_write_cleans_tmp_when_replace_exhausts_retries(
     assert len(calls) == _REPLACE_RETRIES
     # tmp 已被清理：缓存目录里没有残留临时文件
     assert list(target.parent.iterdir()) == []
+
+
+# ===========================================================================
+# 认证与隐私响应隔离（默认安全 + 显式作用域/分桶隔离 + Cache-Control）
+# ===========================================================================
+
+
+class _HeaderAwareFetcher:
+    """按请求头（含自身 extra_headers）区分响应内容的假 fetcher。"""
+
+    def __init__(self, *, extra_headers: dict[str, str] | None = None) -> None:
+        self.extra_headers = dict(extra_headers or {})
+        self.calls: list[tuple[str, dict[str, str]]] = []
+        self.response_headers: dict[str, str] = {}
+
+    def get(self, url: str, **kwargs: Any) -> Response:
+        merged = dict(self.extra_headers)
+        if kwargs.get("headers"):
+            merged.update(kwargs["headers"])
+        self.calls.append((url, merged))
+        # 按实际凭据/语言构造可区分响应体，验证绝无跨用户串联
+        norm = {k.lower(): v for k, v in merged.items()}
+        identity = (
+            norm.get("authorization")
+            or norm.get("proxy-authorization")
+            or norm.get("cookie")
+            or norm.get("x-api-key")
+            or norm.get("x-auth-token")
+            or norm.get("x-access-token")
+            or norm.get("accept-language")
+            or "anonymous"
+        )
+        return Response(
+            url,
+            200,
+            f"body:{identity}".encode(),
+            headers=dict(self.response_headers),
+            request_headers=merged,
+        )
+
+    async def async_get(self, url: str, **kwargs: Any) -> Response:
+        return self.get(url, **kwargs)
+
+
+def _run_requests(
+    fetcher: Any, mw: CacheMiddleware, requests: list[Request]
+) -> list[dict[str, Any]]:
+    class _S(Spider):
+        middlewares = [mw]
+
+        def start_requests(self) -> Iterator[Request]:
+            yield from requests
+
+        def parse(self, response: Response) -> Iterator[dict[str, Any]]:
+            yield {"url": response.url, "body": response.content, "status": response.status}
+
+    return _S(fetcher=fetcher).run()
+
+
+@pytest.mark.parametrize(
+    ("header_name", "val_a", "val_b"),
+    [
+        ("Authorization", "Bearer tokenA", "Bearer tokenB"),
+        ("authorization", "Bearer lowerA", "Bearer lowerB"),
+        ("Proxy-Authorization", "Basic dXNlcjE=", "Basic dXNlcjI="),
+        ("Cookie", "sid=alice", "sid=bob"),
+        ("X-API-Key", "key-a", "key-b"),
+        ("x-api-key", "key-lower-a", "key-lower-b"),
+        ("X-Auth-Token", "auth-a", "auth-b"),
+        ("X-Access-Token", "acc-a", "acc-b"),
+    ],
+)
+def test_authenticated_requests_not_cached_or_leaked_by_default(
+    tmp_path: Path, header_name: str, val_a: str, val_b: str
+) -> None:
+    """默认策略：携带任意认证头（大小写不敏感）均跳过读写，绝不跨用户或向匿名泄漏。"""
+    url = "https://api.example.com/profile"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+
+    # 1. userA 携带认证头请求 -> 不落盘
+    mw_a = CacheMiddleware(cache_dir)
+    res_a = _run_requests(fetcher, mw_a, [Request(url, headers={header_name: val_a})])
+    assert res_a[0]["body"] == f"body:{val_a}".encode()
+    assert mw_a.stats() == {"hits": 0, "misses": 0, "stores": 0, "entries": 0}
+    assert not cache_dir.exists()
+
+    # 2. userB 请求同一 URL -> 绝不拿到 userA 数据，也不落盘
+    mw_b = CacheMiddleware(cache_dir)
+    res_b = _run_requests(fetcher, mw_b, [Request(url, headers={header_name: val_b})])
+    assert res_b[0]["body"] == f"body:{val_b}".encode()
+    assert mw_b.stats()["entries"] == 0
+
+    # 3. 匿名请求同一 URL -> 正常落盘（公开缓存不受影响）
+    mw_anon = CacheMiddleware(cache_dir)
+    res_anon = _run_requests(fetcher, mw_anon, [Request(url)])
+    assert res_anon[0]["body"] == b"body:anonymous"
+    assert mw_anon.stats() == {"hits": 0, "misses": 1, "stores": 1, "entries": 1}
+
+    # 4. 公开条目已存在后，userA 携带认证头再查同一 URL -> 仍绕过公开缓存直达源站
+    res_a2 = _run_requests(
+        fetcher, CacheMiddleware(cache_dir), [Request(url, headers={header_name: val_a})]
+    )
+    assert res_a2[0]["body"] == f"body:{val_a}".encode()
+    assert len(fetcher.calls) == 4
+
+
+def test_fetcher_extra_headers_auth_bypasses_cache_by_default(tmp_path: Path) -> None:
+    """配置在 fetcher.extra_headers 上的凭据头同样触发默认安全绕过，不跨 fetcher 泄漏。"""
+    url = "https://api.example.com/me"
+    cache_dir = tmp_path / "cache"
+    fetcher_a = _HeaderAwareFetcher(extra_headers={"Authorization": "Bearer userA"})
+    fetcher_b = _HeaderAwareFetcher(extra_headers={"Authorization": "Bearer userB"})
+    fetcher_pub = _HeaderAwareFetcher()
+
+    r_a = _run_requests(fetcher_a, CacheMiddleware(cache_dir), [Request(url)])
+    r_b = _run_requests(fetcher_b, CacheMiddleware(cache_dir), [Request(url)])
+    r_pub = _run_requests(fetcher_pub, CacheMiddleware(cache_dir), [Request(url)])
+
+    assert r_a[0]["body"] == b"body:Bearer userA"
+    assert r_b[0]["body"] == b"body:Bearer userB"
+    assert r_pub[0]["body"] == b"body:anonymous"
+    assert len(fetcher_a.calls) == 1
+    assert len(fetcher_b.calls) == 1
+    assert len(fetcher_pub.calls) == 1
+    # 仅匿名请求写入了 1 条公开缓存
+    assert CacheMiddleware(cache_dir).stats()["entries"] == 1
+
+
+def test_response_request_headers_auth_blocks_store(tmp_path: Path) -> None:
+    """若下游中间件在 process_request 之后注入认证头，process_response 仍拦截落盘。"""
+    url = "https://api.example.com/secret"
+    mw = CacheMiddleware(tmp_path / "cache")
+    req = Request(url)
+    resp = Response(
+        url,
+        200,
+        b"private-data",
+        request_headers={"Authorization": "Bearer injected-downstream"},
+    )
+    mw.process_response(resp, req, Spider())
+    assert mw.stats() == {"hits": 0, "misses": 0, "stores": 0, "entries": 0}
+
+
+def test_url_userinfo_and_meta_auth_cookies_bypass_cache_by_default(tmp_path: Path) -> None:
+    """URL 内嵌 userinfo 与 request/meta 中的 auth/cookies 默认不缓存，不与公开条目串扰。"""
+    cache_dir = tmp_path / "cache"
+    mw = CacheMiddleware(cache_dir)
+    spider = Spider()
+
+    # URL userinfo
+    req_userinfo = Request("https://alice:secret@api.example.com/res")
+    assert mw.process_request(req_userinfo, spider) is None
+    mw.process_response(Response(req_userinfo.url, 200, b"alice-data"), req_userinfo, spider)
+
+    # meta auth / cookies 与子类属性 auth / cookies
+    req_auth = Request("https://api.example.com/res", meta={"auth": ("alice", "pw")})
+    req_cookies = Request("https://api.example.com/res", meta={"cookies": {"sid": "xyz"}})
+    assert mw.process_request(req_auth, spider) is None
+    mw.process_response(Response(req_auth.url, 200, b"auth-data"), req_auth, spider)
+    assert mw.process_request(req_cookies, spider) is None
+    mw.process_response(Response(req_cookies.url, 200, b"cookie-data"), req_cookies, spider)
+
+    assert mw.stats() == {"hits": 0, "misses": 0, "stores": 0, "entries": 0}
+    assert not cache_dir.exists()
+
+
+def test_offline_mode_rejects_authenticated_request_by_default(tmp_path: Path) -> None:
+    """offline=True 下未开启认证缓存时：既不回放公开缓存，也绝不放行到网络（抛 IgnoreRequest）。"""
+    url = "https://api.example.com/item"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+    _run_requests(fetcher, CacheMiddleware(cache_dir), [Request(url)])  # 预写公开条目
+
+    mw_offline = CacheMiddleware(cache_dir, offline=True)
+    with pytest.raises(IgnoreRequest, match="authenticated"):
+        mw_offline.process_request(
+            Request(url, headers={"Authorization": "Bearer secret"}), Spider()
+        )
+
+
+def test_optin_cache_authenticated_strictly_isolates_users_and_public(tmp_path: Path) -> None:
+    """cache_authenticated=True：userA / userB / 匿名同目录请求同 URL 各自命中且严格隔离。"""
+    url = "https://api.example.com/dashboard"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+
+    def req_a() -> Request:
+        return Request(url, headers={"Authorization": "Bearer tokenA"})
+
+    def req_b() -> Request:
+        return Request(url, headers={"Authorization": "Bearer tokenB"})
+
+    def req_pub() -> Request:
+        return Request(url)
+
+    # 首轮：三者各自 miss + store（3 个完全独立的磁盘条目）
+    r_a1 = _run_requests(fetcher, CacheMiddleware(cache_dir, cache_authenticated=True), [req_a()])
+    r_b1 = _run_requests(fetcher, CacheMiddleware(cache_dir, cache_authenticated=True), [req_b()])
+    r_p1 = _run_requests(fetcher, CacheMiddleware(cache_dir, cache_authenticated=True), [req_pub()])
+    assert r_a1[0]["body"] == b"body:Bearer tokenA"
+    assert r_b1[0]["body"] == b"body:Bearer tokenB"
+    assert r_p1[0]["body"] == b"body:anonymous"
+    assert len(fetcher.calls) == 3
+    assert CacheMiddleware(cache_dir).stats()["entries"] == 3
+
+    # 二轮：各自精准命中自己的条目，零新增网络请求，绝无跨用户串扰
+    mw_a2 = CacheMiddleware(cache_dir, cache_authenticated=True)
+    mw_b2 = CacheMiddleware(cache_dir, cache_authenticated=True)
+    mw_p2 = CacheMiddleware(cache_dir)  # 即使默认中间件查公开条目也只命中匿名条目
+    r_a2 = _run_requests(fetcher, mw_a2, [req_a()])
+    r_b2 = _run_requests(fetcher, mw_b2, [req_b()])
+    r_p2 = _run_requests(fetcher, mw_p2, [req_pub()])
+    assert r_a2[0]["body"] == b"body:Bearer tokenA"
+    assert r_b2[0]["body"] == b"body:Bearer tokenB"
+    assert r_p2[0]["body"] == b"body:anonymous"
+    assert mw_a2.stats()["hits"] == 1
+    assert mw_b2.stats()["hits"] == 1
+    assert mw_p2.stats()["hits"] == 1
+    assert len(fetcher.calls) == 3
+
+    # 磁盘元数据不得泄露明文凭据
+    for meta_file in cache_dir.glob("*.meta.json"):
+        raw_meta = meta_file.read_text(encoding="utf-8")
+        assert "tokenA" not in raw_meta
+        assert "tokenB" not in raw_meta
+
+    # URL 内嵌 userinfo 开启 cache_authenticated 时也剥离密码再写 meta.json
+    mw_ui = CacheMiddleware(cache_dir, cache_authenticated=True)
+    ui_url = "https://alice:topsecret@api.example.com/vault"
+    mw_ui.process_response(Response(ui_url, 200, b"vault"), Request(ui_url), Spider())
+    for meta_file in cache_dir.glob("*.meta.json"):
+        assert "topsecret" not in meta_file.read_text(encoding="utf-8")
+
+
+def test_optin_cache_scope_isolates_identities_and_defense_in_depth(tmp_path: Path) -> None:
+    """cache_scope（实例级与 request.meta 级）隔离不同身份与公开条目，同 scope 不同 token 也隔离。"""
+    url = "https://api.example.com/orders"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+
+    # 实例级 scope：userA 与 userB 请求同一 URL，各自独立命中
+    r_a1 = _run_requests(
+        fetcher,
+        CacheMiddleware(cache_dir, cache_scope="userA"),
+        [Request(url, headers={"Authorization": "Bearer tokA"})],
+    )
+    r_b1 = _run_requests(
+        fetcher,
+        CacheMiddleware(cache_dir, cache_scope="userB"),
+        [Request(url, headers={"Authorization": "Bearer tokB"})],
+    )
+    r_pub1 = _run_requests(fetcher, CacheMiddleware(cache_dir), [Request(url)])
+    assert r_a1[0]["body"] == b"body:Bearer tokA"
+    assert r_b1[0]["body"] == b"body:Bearer tokB"
+    assert r_pub1[0]["body"] == b"body:anonymous"
+    assert len(fetcher.calls) == 3
+
+    # 纵深防御：即使错误复用了同一个 cache_scope，不同 token 依然隔离不串扰
+    r_wrong = _run_requests(
+        fetcher,
+        CacheMiddleware(cache_dir, cache_scope="userA"),
+        [Request(url, headers={"Authorization": "Bearer tokB"})],
+    )
+    assert r_wrong[0]["body"] == b"body:Bearer tokB"
+    assert len(fetcher.calls) == 4
+
+    # request.meta["cache_scope"] 单次覆盖：同中间件内按租户隔离
+    shared_mw = CacheMiddleware(cache_dir)
+    r_t1 = _run_requests(
+        fetcher,
+        shared_mw,
+        [Request(url, headers={"Cookie": "sid=1"}, meta={"cache_scope": "tenant-1"})],
+    )
+    r_t1_hit = _run_requests(
+        fetcher,
+        shared_mw,
+        [Request(url, headers={"Cookie": "sid=1"}, meta={"cache_scope": "tenant-1"})],
+    )
+    r_t2 = _run_requests(
+        fetcher,
+        shared_mw,
+        [Request(url, headers={"Cookie": "sid=2"}, meta={"cache_scope": "tenant-2"})],
+    )
+    assert r_t1[0]["body"] == r_t1_hit[0]["body"] == b"body:sid=1"
+    assert r_t2[0]["body"] == b"body:sid=2"
+    assert shared_mw.stats()["hits"] == 1
+
+
+def test_optin_vary_headers_isolation_and_uncovered_auth_protection(tmp_path: Path) -> None:
+    """vary_headers 支持按指定头分桶；未覆盖到的认证头仍安全绕过缓存。"""
+    url = "https://shop.example.com/catalog"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+
+    mw_lang = CacheMiddleware(cache_dir, vary_headers=("Accept-Language",))
+    r_en = _run_requests(fetcher, mw_lang, [Request(url, headers={"Accept-Language": "en-US"})])
+    r_zh = _run_requests(fetcher, mw_lang, [Request(url, headers={"Accept-Language": "zh-CN"})])
+    r_en2 = _run_requests(fetcher, mw_lang, [Request(url, headers={"accept-language": "en-US"})])
+    assert r_en[0]["body"] == r_en2[0]["body"] == b"body:en-US"
+    assert r_zh[0]["body"] == b"body:zh-CN"
+    assert mw_lang.stats()["hits"] == 1
+    assert len(fetcher.calls) == 2
+
+    # vary_headers 不含 Authorization 时，携带 Authorization 的请求仍绕过缓存
+    r_auth = _run_requests(
+        fetcher,
+        mw_lang,
+        [Request(url, headers={"Accept-Language": "en-US", "Authorization": "Bearer secret"})],
+    )
+    assert r_auth[0]["body"] == b"body:Bearer secret"
+    assert len(fetcher.calls) == 3
+
+    # 显式 vary_headers=("Authorization",)：仅带 Authorization 时允许按头分桶
+    mw_auth_vary = CacheMiddleware(cache_dir, vary_headers=("Authorization",))
+    _run_requests(fetcher, mw_auth_vary, [Request(url, headers={"Authorization": "Bearer A"})])
+    _run_requests(fetcher, mw_auth_vary, [Request(url, headers={"Authorization": "Bearer A"})])
+    assert mw_auth_vary.stats()["hits"] == 1
+    # 若同时带了未纳入 vary_headers 的 Cookie，仍拒绝缓存
+    before_entries = mw_auth_vary.stats()["entries"]
+    _run_requests(
+        fetcher,
+        mw_auth_vary,
+        [Request(url, headers={"Authorization": "Bearer C", "Cookie": "sid=extra"})],
+    )
+    assert mw_auth_vary.stats()["entries"] == before_entries
+
+
+@pytest.mark.parametrize(
+    "cc_header_name, cc_value",
+    [
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "private"),
+        ("cache-control", "max-age=60, PRIVATE"),
+        ("Cache-Control", 'private="Set-Cookie, X-Secret", max-age=60'),
+        ("CACHE-CONTROL", "public, no-store"),
+    ],
+)
+def test_cache_control_no_store_and_private_not_cached(
+    tmp_path: Path, cc_header_name: str, cc_value: str
+) -> None:
+    """Cache-Control 含 private / no-store 时默认不落盘，public 正常缓存，opt-in 可覆盖。"""
+    url = "https://api.example.com/feed"
+    cache_dir = tmp_path / "cache"
+    fetcher = _HeaderAwareFetcher()
+    fetcher.response_headers = {cc_header_name: cc_value}
+
+    # 默认不缓存（即使显式设置 cache_scope 也尊重 Cache-Control）
+    mw = CacheMiddleware(cache_dir)
+    _run_requests(fetcher, mw, [Request(url)])
+    _run_requests(fetcher, mw, [Request(url)])
+    assert len(fetcher.calls) == 2
+    assert mw.stats()["stores"] == 0
+    assert mw.stats()["entries"] == 0
+
+    mw_scoped = CacheMiddleware(cache_dir, cache_scope="userA")
+    _run_requests(fetcher, mw_scoped, [Request(url)])
+    assert mw_scoped.stats()["stores"] == 0
+
+    # 显式 respect_cache_control=False 允许缓存
+    mw_optin = CacheMiddleware(cache_dir, respect_cache_control=False)
+    _run_requests(fetcher, mw_optin, [Request(url)])
+    _run_requests(fetcher, mw_optin, [Request(url)])
+    assert mw_optin.stats()["stores"] == 1
+    assert mw_optin.stats()["hits"] == 1
+
+
+def test_cache_control_public_is_cached(tmp_path: Path) -> None:
+    """Cache-Control: public, max-age=3600 正常缓存命中。"""
+    url = "https://cdn.example.com/public"
+    fetcher = _HeaderAwareFetcher()
+    fetcher.response_headers = {"Cache-Control": "public, max-age=3600"}
+    mw = CacheMiddleware(tmp_path / "cache")
+    _run_requests(fetcher, mw, [Request(url)])
+    _run_requests(fetcher, mw, [Request(url)])
+    assert len(fetcher.calls) == 1
+    assert mw.stats()["hits"] == 1
+
+
+def test_cache_key_domain_separation_and_config_validation(tmp_path: Path) -> None:
+    """隔离键与公开键严格域分离、防分隔符注入碰撞；非法配置立即抛 ConfigError。"""
+    url = "https://api.example.com/x"
+    k_pub = CacheMiddleware.cache_key("GET", url)
+    k_scope = CacheMiddleware.cache_key("GET", url, scope="u1")
+    k_vary = CacheMiddleware.cache_key("GET", url, vary={"authorization": "Bearer 1"})
+    # 尝试通过分隔符注入制造 scope/vary 碰撞 -> 长度前缀编码保证永不碰撞
+    k_inject_1 = CacheMiddleware.cache_key("GET", url, scope="a", vary={"b": "c"})
+    k_inject_2 = CacheMiddleware.cache_key("GET", url, scope="a\x00vary:1:b=1:c;")
+    assert len({k_pub, k_scope, k_vary, k_inject_1, k_inject_2}) == 5
+    # 大小写不同但含义相同的 vary 头产出同键
+    assert CacheMiddleware.cache_key(
+        "GET", url, vary={"Authorization": "Bearer 1"}
+    ) == CacheMiddleware.cache_key("GET", url, vary={"authorization": "Bearer 1"})
+
+    # 非法配置校验
+    with pytest.raises(ConfigError, match="cache_scope"):
+        CacheMiddleware(tmp_path, cache_scope="")
+    with pytest.raises(ConfigError, match="cache_scope"):
+        CacheMiddleware(tmp_path, cache_scope="   ")
+    with pytest.raises(ConfigError, match="bare string"):
+        CacheMiddleware(tmp_path, vary_headers="Authorization")
+    with pytest.raises(ConfigError, match="vary_headers"):
+        CacheMiddleware(tmp_path, vary_headers=[""])
+    with pytest.raises(ConfigError, match="cache_scope"):
+        CacheMiddleware(tmp_path).process_request(
+            Request(url, meta={"cache_scope": "  "}), Spider()
+        )
+
+    # 覆盖内部辅助边界：IPv6/端口/非法端口 userinfo 剥离与标量凭据规范化
+    from web_crawler.spider.cache import _canonicalize_credential, _strip_userinfo
+
+    assert _strip_userinfo("https://u:p@[::1]:8443/x") == "https://[::1]:8443/x"
+    assert _strip_userinfo("https://u:p@example.com:badport/x") == "https://example.com/x"
+    assert _canonicalize_credential("raw-token") == "raw-token"
