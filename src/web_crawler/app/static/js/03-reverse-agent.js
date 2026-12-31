@@ -560,9 +560,13 @@
       };
       Object.keys(fields).forEach(function(key) {
         var el = reverseForm.querySelector('[name="' + fields[key] + '"]');
-        if (el && cfg[key] !== undefined && cfg[key] !== null) {
-          el.value = Array.isArray(cfg[key]) ? cfg[key].join(', ') : String(cfg[key]);
+        if (!el) { return; }
+        if (cfg[key] === undefined || cfg[key] === null) {
+          /* os_name 为 null 即「本机系统（自动）」，回填到空值选项 */
+          if (key === 'os_name') { el.value = ''; }
+          return;
         }
+        el.value = Array.isArray(cfg[key]) ? cfg[key].join(', ') : String(cfg[key]);
       });
       /* 复选框 */
       var checkboxes = {

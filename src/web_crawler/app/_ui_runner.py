@@ -209,7 +209,7 @@ class ReverseAgentRunner:
                 target_params=cfg_dict.get("target_params") or None,
                 headless=bool(cfg_dict.get("headless", False)),
                 proxy=cfg_dict.get("proxy") or None,
-                os_name=str(cfg_dict.get("os_name", "windows")),
+                os_name=cfg_dict.get("os_name") or None,
                 dom_prune_max_chars=int(cfg_dict.get("dom_prune_max_chars", 0)),
                 # 单一模型策略：DomPruner/Confidence 都用规则路径，不调用 LLM 重排/评分
                 enable_checkpoint=bool(cfg_dict.get("enable_checkpoint", False)),

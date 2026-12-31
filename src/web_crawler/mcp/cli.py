@@ -699,7 +699,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="无头模式（默认 False，可见浏览器）",
     )
     p.add_argument("--proxy", default="", help="代理（如 http://u:p@host:port）")
-    p.add_argument("--os", default="windows", help="OS 指纹（默认 windows）")
+    p.add_argument(
+        "--os", default=None, help="OS 指纹（windows / macos / linux，默认跟随本机系统）"
+    )
     p.add_argument(
         "--enable-checkpoint",
         action="store_true",

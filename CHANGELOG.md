@@ -127,6 +127,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ReverseAgent / `solve_url` 的浏览器指纹 OS 默认跟随本机**：
+  `ReverseAgentConfig.os_name` 与 `web-crawler-reverse --os` 的默认值由写死的
+  `"windows"` 改为 `None`（Web UI 下拉新增「本机系统（自动）」并设为默认，
+  显式选择仍原样生效），`CaptchaManager.solve_url` 不再强制 Windows 指纹。
+  Camoucat 0.5.13 随附的 camoucore 0.10.0 在标准版上只渲染本机身份，Linux /
+  macOS 主机指定 Windows 指纹会在启动时抛 `UnsupportedOSSpoof`——2026-12-31
+  的 Nightly 两条 slow e2e 因此变红，Docker / Linux 用户则是 `ReverseAgent`
+  与 `solve_url` 直接不可用；Windows 主机行为不变。
 - **[Security] 认证安全磁盘缓存隔离与默认路径流式 `max_bytes` 硬限额**：
   `CacheMiddleware` 对携带认证/凭据头（`Authorization` / `Proxy-Authorization` /
   `Cookie` / `X-API-Key` / `X-Auth-Token` / `X-Access-Token`，含

@@ -455,7 +455,7 @@ class TestBuildReverseConfig:
         assert config["max_steps"] == 20
         assert config["headless"] is False
         assert config["proxy"] is None
-        assert config["os_name"] == "windows"
+        assert config["os_name"] is None
         assert config["dom_prune_max_chars"] == 0
         assert config["enable_checkpoint"] is False
         assert config["enable_guard"] is False
@@ -463,6 +463,11 @@ class TestBuildReverseConfig:
         assert config["min_confidence"] == 0.4
         assert config["target_params"] == []
         assert config["allowed_domains"] is None
+
+    def test_os_name_empty_means_host(self) -> None:
+        """下拉框选「本机系统（自动）」时 os_name 为 None，不再写死 windows。"""
+        assert build_reverse_config({"os_name": [""]})["os_name"] is None
+        assert build_reverse_config({"os_name": ["linux"]})["os_name"] == "linux"
 
     def test_with_options(self) -> None:
         """启用所有选项时配置正确。"""
@@ -524,7 +529,7 @@ class TestNormalizeImportedConfig:
         result = _normalize_imported_config({})
         assert result["max_steps"] == 20
         assert result["headless"] is False
-        assert result["os_name"] == "windows"
+        assert result["os_name"] is None
         assert result["min_confidence"] == 0.4
         assert result["enable_guard"] is True
         assert result["enable_screenshot"] is True
@@ -594,7 +599,7 @@ class TestNormalizeImportedConfig:
         result = _normalize_imported_config(data)
         assert result["max_steps"] == 20
         assert result["proxy"] is None
-        assert result["os_name"] == "windows"
+        assert result["os_name"] is None
 
     def test_invalid_types_fallback(self) -> None:
         """无效类型转换失败时回退默认。"""
@@ -611,7 +616,7 @@ class TestNormalizeImportedConfig:
                 raise ValueError("boom")
 
         result = _normalize_imported_config({"os_name": _BadStr()})
-        assert result["os_name"] == "windows"
+        assert result["os_name"] is None
 
 
 class TestAsIntFloat:

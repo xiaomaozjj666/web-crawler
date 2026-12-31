@@ -371,7 +371,8 @@ def build_reverse_config(form: dict[str, list[str]]) -> dict[str, object]:
         "target_params": target_params,
         "headless": value("headless", "false") == "true",
         "proxy": value("proxy", "") or None,
-        "os_name": value("os_name", "windows"),
+        # 下拉框空值 = 本机系统（自动）
+        "os_name": value("os_name") or None,
         "dom_prune_max_chars": dom_prune_max_chars,
         "dom_prune_llm_rank": checked("dom_prune_llm_rank"),
         "enable_checkpoint": checked("enable_checkpoint"),
@@ -391,7 +392,7 @@ _CONFIG_FIELD_SPECS: tuple[tuple[str, type, object], ...] = (
     ("target_params", list, []),
     ("headless", bool, False),
     ("proxy", str, None),
-    ("os_name", str, "windows"),
+    ("os_name", str, None),
     ("dom_prune_max_chars", int, 0),
     ("dom_prune_llm_rank", bool, False),
     ("enable_checkpoint", bool, False),

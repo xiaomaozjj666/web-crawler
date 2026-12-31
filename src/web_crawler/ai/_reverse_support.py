@@ -75,7 +75,9 @@ class ReverseAgentConfig:
     wait_after_navigate: float = 3.0
     target_params: list[str] | None = None
     proxy: str | None = None
-    os_name: str = "windows"
+    # 指纹 OS。None = 跟随本机系统：Camoucat 标准版（camoucore 0.10.0 起）只渲染
+    # 本机身份，在 Linux / macOS 主机上指定 "windows" 会在启动时抛 UnsupportedOSSpoof
+    os_name: str | None = None
     # Planner：周期重规划间隔（步），None 表示禁用 Planner
     planner_interval: int | None = 5
     # LoopDetector：触发循环的重复次数阈值

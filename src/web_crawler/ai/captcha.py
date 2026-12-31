@@ -1012,7 +1012,6 @@ class CaptchaManager:
 
         kwargs = dict(fetcher_kwargs or {})
         with CamoufoxFetcher(
-            os="windows",
             humanize=True,
             headless=headless,
             timeout=fetch_timeout,

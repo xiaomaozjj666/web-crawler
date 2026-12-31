@@ -85,6 +85,34 @@ def test_captcha_manager_no_captcha() -> None:
     assert CaptchaManager().handle(page) is True
 
 
+def test_solve_url_leaves_fingerprint_os_to_host() -> None:
+    """solve_url 不写死 Windows 指纹：Camoucat 标准版在 Linux / macOS 上会拒绝启动。"""
+    captured: dict[str, object] = {}
+
+    class _Fetcher:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def __enter__(self) -> _Fetcher:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def fetch(self, url: str) -> None:
+            return None
+
+    with (
+        patch("web_crawler.compat.require_camoufox"),
+        patch("web_crawler.fetchers.camoufox.CamoufoxFetcher", _Fetcher),
+    ):
+        result = CaptchaManager().solve_url("https://example.com/login")
+
+    assert "os" not in captured
+    assert captured["humanize"] is True
+    assert result["solved"] is None
+
+
 # ---------------------------------------------------------------------------
 # ImageCaptchaSolver 集成
 # ---------------------------------------------------------------------------

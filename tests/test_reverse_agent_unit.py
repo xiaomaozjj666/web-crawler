@@ -382,7 +382,7 @@ class TestReverseAgentConfig:
         assert cfg.max_steps == 20
         assert cfg.headless is False
         assert cfg.wait_after_navigate == 3.0
-        assert cfg.os_name == "windows"
+        assert cfg.os_name is None
         assert cfg.planner_interval == 5
         assert cfg.loop_threshold == 3
         assert cfg.max_history == 25
@@ -404,6 +404,29 @@ class TestReverseAgentConfig:
         assert cfg.humanize_input is True
         assert cfg.enable_image_captcha is True
         assert cfg.should_stop is None  # 默认不启用停止回调
+
+    @pytest.mark.asyncio
+    async def test_arun_leaves_fingerprint_os_to_host(self) -> None:
+        """默认配置不向 Camoufox 指定指纹 OS，显式指定才透传。
+
+        Camoucat 标准版（camoucore 0.10.0，Camoucat 0.5.13 随附）只渲染本机身份，
+        在 Linux / macOS 上写死 "windows" 会在启动时抛 UnsupportedOSSpoof。
+        """
+        captured: list[dict[str, Any]] = []
+
+        def fake_fetcher(**kwargs: Any) -> None:
+            captured.append(kwargs)
+            raise RuntimeError("stop before browser")
+
+        with patch("web_crawler.ai.reverse_agent.CamoufoxFetcher", fake_fetcher):
+            with pytest.raises(RuntimeError, match="stop before browser"):
+                await _make_agent().arun("https://x.example/", task="t")
+            with pytest.raises(RuntimeError, match="stop before browser"):
+                await _make_agent(os_name="macos").arun("https://x.example/", task="t")
+        # arun 透传 os_name；None 由 CamoufoxFetcher._launch_kwargs 省略，交给 Camoufox 取本机
+        assert captured[0]["os"] is None
+        assert captured[0]["network_idle"] is False
+        assert captured[1]["os"] == "macos"
 
 
 # ---------------------------------------------------------------------------
